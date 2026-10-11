@@ -96,10 +96,7 @@ static bool import_to_cuda(NVDriver *drv, NVDriverImage *image, int bpc, int cha
         return false;
     }
 
-    //For some reason, this close *must* be *here*, otherwise we will get random visual glitches.
-    close(image->nvFd2);
     image->nvFd = 0;
-    image->nvFd2 = 0;
 
     CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC mipmapArrayDesc = {
         .arrayDesc = {
@@ -676,8 +673,8 @@ static BackingImage *direct_allocateBackingImage_perPlane(NVDriver *drv, NVSurfa
     LOG_DEBUG("Allocating per-plane BackingImage: %p %ux%u", backingImage, surface->width, surface->height);
 
     for (uint32_t i = 0; i < fmtInfo->numPlanes; i++) {
-        int memFd = -1, memFd2 = -1, drmFd = -1;
-        if (!alloc_buffer(&drv->driverContext, driverImages[i].memorySize, &driverImages[i], &memFd, &memFd2, &drmFd)) {
+        int memFd = -1, drmFd = -1;
+        if (!alloc_buffer(&drv->driverContext, driverImages[i].memorySize, &driverImages[i], &memFd, &drmFd)) {
             goto fail;
         }
 
@@ -689,12 +686,12 @@ static BackingImage *direct_allocateBackingImage_perPlane(NVDriver *drv, NVSurfa
         };
         if (CHECK_CUDA_RESULT(drv->cu->cuImportExternalMemory(&backingImage->cudaImages[i].extMem, &extMemDesc))) {
             // memFd was consumed (and closed) by libcuda, even on failure.
-            close(memFd2);
+            //close(memFd2);
             close(drmFd);
             goto fail;
         }
         // memFd is now owned by CUDA; memFd2 must be closed here (see import_to_cuda).
-        close(memFd2);
+        //close(memFd2);
         backingImage->fds[i] = drmFd;
         cacheBackingImageFdStat(backingImage, (int) i);
 
@@ -765,12 +762,11 @@ static BackingImage *direct_allocateBackingImage_single(NVDriver *drv, NVSurface
     LOG_DEBUG("Allocating single BackingImage: %p %ux%u = %u bytes", backingImage, surface->width, surface->height, backingImage->totalSize);
 
     int memFd = -1;
-    int memFd2 = -1;
     int drmFd = -1;
-    if (!alloc_buffer(&drv->driverContext, backingImage->totalSize, driverImages, &memFd, &memFd2, &drmFd)) {
+    if (!alloc_buffer(&drv->driverContext, backingImage->totalSize, driverImages, &memFd, &drmFd)) {
         goto fail;
     }
-    LOG_DEBUG("Allocate single Buffer: %d %d %d", memFd, memFd2, drmFd);
+    LOG_DEBUG("Allocate single Buffer: %d %d", memFd, drmFd);
 
     const CUDA_EXTERNAL_MEMORY_HANDLE_DESC extMemDesc = {
         .type      = CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD,
@@ -785,9 +781,7 @@ static BackingImage *direct_allocateBackingImage_single(NVDriver *drv, NVSurface
         goto fail;
     }
 
-    close(memFd2);
     memFd = -1;
-    memFd2 = -1;
 
     for (uint32_t i = 0; i < fmtInfo->numPlanes; i++) {
         // The single buffer is exported under one DRM modifier that carries a
@@ -844,9 +838,6 @@ static BackingImage *direct_allocateBackingImage_single(NVDriver *drv, NVSurface
 fail:
     if (memFd >= 0) {
         close(memFd);
-    }
-    if (memFd2 >= 0) {
-        close(memFd2);
     }
     if (drmFd >= 0) {
         close(drmFd);
@@ -924,9 +915,6 @@ bail:
     for (uint32_t i = 0; i < fmtInfo->numPlanes; i++) {
         if (driverImages[i].nvFd != 0) {
             close(driverImages[i].nvFd);
-        }
-        if (driverImages[i].nvFd2 != 0) {
-            close(driverImages[i].nvFd2);
         }
         if (driverImages[i].drmFd != 0) {
             close(driverImages[i].drmFd);

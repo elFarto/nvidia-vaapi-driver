@@ -730,22 +730,15 @@ uint32_t calculate_unified_image_layout(const NVDriverContext *context, NVDriver
 }
 
 // Imports an already-allocated block-linear buffer (memFd) into NVKMS and exports
-// it as a PRIME dma-buf. On success a kept-alive dup of memFd is returned in *nvFd2
-// (needed for the later CUDA import) along with the exported dma-buf in *drmFd; the
+// it as a PRIME dma-buf. On success the exported dma-buf os returned in *drmFd; the
 // caller retains ownership of memFd. On failure every fd allocated here is released
 // and memFd is left untouched for the caller to close.
 static bool import_and_export_buffer(const NVDriverContext *context, const int memFd, const uint32_t importSize,
                                      const uint32_t pitchInBlocks, const uint32_t log2GobsPerBlockX,
                                      const uint32_t log2GobsPerBlockY, const uint32_t log2GobsPerBlockZ,
-                                     int *nvFd2, int *drmFd) {
-     int memFd2 = dup(memFd);
-     if (memFd2 == -1) {
-         LOG("dup failed");
-         return false;
-     }
-
+                                     int *drmFd) {
      struct NvKmsKapiPrivImportMemoryParams nvkmsParams = {
-         .memFd = memFd2,
+         .memFd = memFd,
          .surfaceParams = {
              .layout = NvKmsSurfaceMemoryLayoutBlockLinear,
              .blockLinear = {
@@ -789,7 +782,6 @@ static bool import_and_export_buffer(const NVDriverContext *context, const int m
          goto prime_err;
      }
 
-     *nvFd2 = memFd2;
      *drmFd = prime_handle.fd;
      return true;
 
@@ -810,14 +802,10 @@ gem_err:
      }
 
 err:
-     if (memFd2 >= 0) {
-         close(memFd2);
-     }
-
      return false;
 }
 
-bool alloc_buffer(NVDriverContext *context, const uint32_t totalSize, const NVDriverImage images[], int *nvFd, int *nvFd2, int *drmFd) {
+bool alloc_buffer(NVDriverContext *context, const uint32_t totalSize, const NVDriverImage images[], int *nvFd, int *drmFd) {
      int memFd = -1;
      bool ret = alloc_memory(context, totalSize, &memFd);
      if (!ret) {
@@ -831,16 +819,15 @@ bool alloc_buffer(NVDriverContext *context, const uint32_t totalSize, const NVDr
      LOG_DEBUG("alloc_buffer: totalSize=%u importSize=%u pitchInBlocks=%u log2GobsPerBlockY=%u",
                totalSize, imageSizeInBytes, pitchInBlocks, images[0].log2GobsPerBlockY);
 
-     int memFd2 = -1, primeFd = -1;
+     int primeFd = -1;
      if (!import_and_export_buffer(context, memFd, imageSizeInBytes, pitchInBlocks,
                                    images[0].log2GobsPerBlockX, images[0].log2GobsPerBlockY,
-                                   images[0].log2GobsPerBlockZ, &memFd2, &primeFd)) {
+                                   images[0].log2GobsPerBlockZ, &primeFd)) {
          close(memFd);
          return false;
      }
 
      *nvFd = memFd;
-     *nvFd2 = memFd2;
      *drmFd = primeFd;
      return true;
 }
@@ -880,10 +867,9 @@ bool alloc_buffer(NVDriverContext *context, const uint32_t totalSize, const NVDr
      //TODO find the proper page size
      imageSizeInBytes = ROUND_UP(imageSizeInBytes, 65536);
 
-     int memFd2 = -1, primeFd = -1;
+     int primeFd = -1;
      if (!import_and_export_buffer(context, memFd, imageSizeInBytes, pitchInBlocks,
-                                   log2GobsPerBlockX, log2GobsPerBlockY, log2GobsPerBlockZ,
-                                   &memFd2, &primeFd)) {
+                                   log2GobsPerBlockX, log2GobsPerBlockY, log2GobsPerBlockZ, &primeFd)) {
          close(memFd);
          return false;
      }
@@ -891,7 +877,6 @@ bool alloc_buffer(NVDriverContext *context, const uint32_t totalSize, const NVDr
      image->width = width;
      image->height = height;
      image->nvFd = memFd;
-     image->nvFd2 = memFd2; //not sure why we can't close this one, we shouldn't need it after importing the image
      image->drmFd = primeFd;
      image->mods = DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, context->sector_layout, context->page_kind_generation, context->generic_page_kind, log2GobsPerBlockY);
      image->offset = 0;
