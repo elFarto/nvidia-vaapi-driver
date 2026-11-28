@@ -181,9 +181,20 @@ static bool backingImageFdMatchesStat(const BackingImage *img, const struct stat
            img->st_ino[index] == fdStat->st_ino;
 }
 
+static bool backingImageFormatMatchesImport(NVFormat backingFormat, NVFormat importFormat) {
+    if (backingFormat == importFormat) {
+        return true;
+    }
+    // direct_fillExportDescriptor() exports 12-bit P012 surfaces under the
+    // DRM_FORMAT_P016 fourcc (same 2-plane 16-bit semi-planar layout). Allow
+    // clients to re-import them using that exported fourcc.
+    return backingFormat == NV_FORMAT_P012 && importFormat == NV_FORMAT_P016;
+}
+
 static bool backingImageMatchesImport(BackingImage *img, const struct stat *fdStat, NVFormat format, uint32_t width, uint32_t height) {
     if (img == NULL || img->isExternalBuffer || img->borrowedCudaResources ||
-        img->format != format || img->width != width || img->height != height) {
+        !backingImageFormatMatchesImport(img->format, format) ||
+        img->width != width || img->height != height) {
         return false;
     }
     for (int i = 0; i < 4; i++) {
