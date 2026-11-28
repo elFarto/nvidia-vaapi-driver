@@ -165,6 +165,7 @@ typedef struct {
     bool (*realiseSurface)(struct _NVDriver *drv, NVSurface *surface);
     bool (*fillExportDescriptor)(struct _NVDriver *drv, NVSurface *surface, VADRMPRIMESurfaceDescriptor *desc);
     void (*destroyAllBackingImage)(struct _NVDriver *drv);
+    void (*pruneDetachedBackingImages)(struct _NVDriver *drv);
 } NVBackend;
 
 typedef struct _NVDriver
