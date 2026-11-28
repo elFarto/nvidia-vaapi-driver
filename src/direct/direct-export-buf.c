@@ -1039,8 +1039,15 @@ static void direct_detachBackingImageFromSurface(NVDriver *drv, NVSurface *surfa
     }
 
     if (surface->backingImage->isExternalBuffer || surface->backingImage->borrowedCudaResources) {
+        const bool wasBorrowed = surface->backingImage->borrowedBackingImage != NULL;
         destroyBackingImage(drv, surface->backingImage);
         surface->backingImage = NULL;
+        // Releasing a borrowed surface decrements the underlying backing image's
+        // borrowCount and closes its duplicated dma-buf FDs, which can make
+        // previously pinned detached images eligible for reclamation.
+        if (wasBorrowed) {
+            pruneDetachedBackingImagesToLimits(drv);
+        }
         return;
     }
 
@@ -1155,6 +1162,9 @@ static bool direct_realiseSurface(NVDriver *drv, NVSurface *surface) {
     pthread_mutex_lock(&surface->mutex);
     //check again to see if it's just been created
     if (surface->backingImage == NULL) {
+        // Reclaim any detached backing images whose clients have closed their
+        // dma-buf references since the last detach before allocating more VRAM.
+        pruneDetachedBackingImagesToLimits(drv);
         //try to find a free surface
         BackingImage *img = direct_allocateBackingImage(drv, surface);
         if (img == NULL) {
@@ -1302,5 +1312,6 @@ const NVBackend DIRECT_BACKEND = {
     .detachBackingImageFromSurface = direct_detachBackingImageFromSurface,
     .realiseSurface = direct_realiseSurface,
     .fillExportDescriptor = direct_fillExportDescriptor,
-    .destroyAllBackingImage = direct_destroyAllBackingImage
+    .destroyAllBackingImage = direct_destroyAllBackingImage,
+    .pruneDetachedBackingImages = pruneDetachedBackingImagesToLimits
 };

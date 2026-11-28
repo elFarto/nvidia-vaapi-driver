@@ -2210,6 +2210,9 @@ static VAStatus nvDestroyContext(
         finishContextSurfacesLocked(drv, context);
         deleteObject(drv, context);
         pthread_mutex_unlock(&drv->objectCreationMutex);
+        if (drv->backend->pruneDetachedBackingImages != NULL) {
+            drv->backend->pruneDetachedBackingImages(drv);
+        }
         return VA_STATUS_SUCCESS;
     }
 
@@ -2225,6 +2228,9 @@ static VAStatus nvDestroyContext(
 
     deleteObject(drv, context);
     pthread_mutex_unlock(&drv->objectCreationMutex);
+    if (drv->backend->pruneDetachedBackingImages != NULL) {
+        drv->backend->pruneDetachedBackingImages(drv);
+    }
 
     return VA_STATUS_SUCCESS;
 }
