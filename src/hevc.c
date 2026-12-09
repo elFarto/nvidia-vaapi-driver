@@ -237,18 +237,105 @@ static void copyHEVCPicParam(NVContext *ctx, NVBuffer* buffer, CUVIDPICPARAMS *p
 
     ppc->NumPocTotalCurr = ppc->NumPocStCurrBefore + ppc->NumPocStCurrAfter + ppc->NumPocLtCurr;
 
-    int numDeltaPocs = 0;
-    for (int i = 1; i < 16; i++) {
-        if (ppc->RefPicIdx[i] != -1 && !ppc->IsLongTerm[i])
-            numDeltaPocs++;
-    }
-    ppc->NumDeltaPocsOfRefRpsIdx = numDeltaPocs;
-
     //This is required to make sure that the RefPicSetStCurrBefore and RefPicSetStCurrAfter arrays are in the correct order
     //VA-API doesn't pass this is, only marking each picture if it's in the arrays.
     //I'm not sure this is correct
     qsort_r(ppc->RefPicSetStCurrBefore, ppc->NumPocStCurrBefore, sizeof(unsigned char), (__compar_d_fn_t) sortFuncRev, ppc->PicOrderCntVal);
     qsort_r(ppc->RefPicSetStCurrAfter, ppc->NumPocStCurrAfter, sizeof(unsigned char), (__compar_d_fn_t) sortFunc, ppc->PicOrderCntVal);
+}
+
+typedef struct {
+    const uint8_t *data;
+    uint32_t size;
+    uint32_t pos;      // byte position in data
+    int bit;           // next bit within data[pos], 7 = MSB
+    int zeros;         // consecutive zero bytes seen, for emulation prevention
+    uint32_t bitsRead; // RBSP bits consumed
+    bool error;
+} HEVCBitReader;
+
+static void brNextByte(HEVCBitReader *br) {
+    br->zeros = br->data[br->pos] == 0 ? br->zeros + 1 : 0;
+    br->pos++;
+    br->bit = 7;
+    if (br->zeros >= 2 && br->pos < br->size && br->data[br->pos] == 3) {
+        br->pos++;
+        br->zeros = 0;
+    }
+}
+
+static uint32_t brBits(HEVCBitReader *br, int n) {
+    uint32_t v = 0;
+    while (n-- > 0) {
+        if (br->pos >= br->size) {
+            br->error = true;
+            return 0;
+        }
+        v = (v << 1) | ((br->data[br->pos] >> br->bit) & 1);
+        br->bitsRead++;
+        if (br->bit-- == 0)
+            brNextByte(br);
+    }
+    return v;
+}
+
+static uint32_t brUE(HEVCBitReader *br) {
+    int leadingZeros = 0;
+    while (!brBits(br, 1)) {
+        if (br->error || ++leadingZeros > 31) {
+            br->error = true;
+            return 0;
+        }
+    }
+    return ((1u << leadingZeros) - 1) + brBits(br, leadingZeros);
+}
+
+// VA-API doesn't pass NumDeltaPocs[RefRpsIdx], which NVDEC needs to parse a slice-header
+// st_ref_pic_set() that uses inter RPS prediction. Recover it by walking that syntax:
+// st_rps_bits tells us exactly where it ends, so the loop count gives NumDeltaPocs + 1.
+static int hevcSliceRefRpsNumDeltaPocs(const CUVIDHEVCPICPARAMS *ppc, const uint8_t *nal, uint32_t size) {
+    if (ppc->NumBitsForShortTermRPSInSlice == 0 || ppc->num_short_term_ref_pic_sets == 0 || size < 3)
+        return 0;
+
+    HEVCBitReader br = { .data = nal, .size = size, .bit = 7 };
+    brBits(&br, 1); // forbidden_zero_bit
+    int nalType = brBits(&br, 6);
+    brBits(&br, 9); // nuh_layer_id, nuh_temporal_id_plus1
+
+    if (!brBits(&br, 1)) // first_slice_segment_in_pic_flag
+        return -1;
+    if (nalType >= 16 && nalType <= 23)
+        brBits(&br, 1); // no_output_of_prior_pics_flag
+    brUE(&br); // slice_pic_parameter_set_id
+    brBits(&br, ppc->num_extra_slice_header_bits);
+    brUE(&br); // slice_type
+    if (ppc->output_flag_present_flag)
+        brBits(&br, 1);
+    if (ppc->separate_colour_plane_flag)
+        brBits(&br, 2);
+    if (nalType == 19 || nalType == 20) // IDR pictures carry no RPS
+        return 0;
+    brBits(&br, ppc->log2_max_pic_order_cnt_lsb_minus4 + 4);
+    if (brBits(&br, 1)) // short_term_ref_pic_set_sps_flag
+        return 0;
+
+    uint32_t rpsStart = br.bitsRead;
+    if (!brBits(&br, 1)) // inter_ref_pic_set_prediction_flag
+        return 0;
+    brUE(&br); // delta_idx_minus1
+    brBits(&br, 1); // delta_rps_sign
+    brUE(&br); // abs_delta_rps_minus1
+
+    uint32_t rpsEnd = rpsStart + ppc->NumBitsForShortTermRPSInSlice;
+    int iterations = 0;
+    while (br.bitsRead < rpsEnd && !br.error) {
+        if (!brBits(&br, 1)) // used_by_curr_pic_flag
+            brBits(&br, 1);  // use_delta_flag
+        iterations++;
+    }
+    if (br.error || br.bitsRead != rpsEnd || iterations == 0)
+        return -1;
+    return iterations - 1;
 }
 
 static void copyHEVCSliceParam(NVContext *ctx, NVBuffer* buffer, CUVIDPICPARAMS *picParams)
@@ -266,6 +353,13 @@ static void copyHEVCSliceData(NVContext *ctx, NVBuffer* buf, CUVIDPICPARAMS *pic
         static const uint8_t header[] = { 0, 0, 1 }; //1 as a 24-bit Big Endian
 
         VASliceParameterBufferHEVC *sliceParams = &((VASliceParameterBufferHEVC*) ctx->lastSliceParams)[i];
+
+        int numDeltaPocs = hevcSliceRefRpsNumDeltaPocs(&picParams->CodecSpecific.hevc,
+                                                       PTROFF(buf->ptr, sliceParams->slice_data_offset),
+                                                       sliceParams->slice_data_size);
+        if (numDeltaPocs >= 0)
+            picParams->CodecSpecific.hevc.NumDeltaPocsOfRefRpsIdx = numDeltaPocs;
+
         uint32_t offset = (uint32_t) ctx->bitstreamBuffer.size;
         appendBuffer(&ctx->sliceOffsets, &offset, sizeof(offset));
         appendBuffer(&ctx->bitstreamBuffer, header, sizeof(header));
