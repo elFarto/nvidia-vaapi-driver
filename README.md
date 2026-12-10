@@ -126,8 +126,7 @@ Environment variables used to control the behavior of this library.
 | `NVD_BACKEND` | Controls which backend this library uses. Either `egl`, or `direct` (default). See [direct backend](#direct-backend) for more details. |
 | `NVD_MAX_DETACHED_BACKING_IMAGE_BYTES` | Target upper bound (in bytes) on the size of the detached backing-image cache used by the direct backend to recycle decode surfaces across stream switches. Lower this on low-VRAM GPUs to reduce memory usage at the cost of more re-allocation when streams change. Set to `0` to reclaim every eligible detached image. Default: scales with the GPU — total VRAM / 64 (~1.6%), clamped to 64 MiB–512 MiB; falls back to `134217728` (128 MiB) if the VRAM size cannot be queried. |
 | `NVD_MAX_DETACHED_BACKING_IMAGES` | Target upper bound on the number of cached detached backing images. Set to `0` to reclaim every eligible detached image. Default: `16`. |
-
-On Linux, a detached image with DMA-BUF references held by the client is not eligible for reclamation. It may temporarily exceed either cache target and becomes eligible after the client closes those references.
+| `NVD_SINGLE_BUFFER` | Set to `1` to make all planes share one DRM modifier, avoiding Chromium's modifier CHECK on small YUV surfaces (see [#474](https://github.com/elFarto/nvidia-vaapi-driver/issues/474)). Keep this setting local to the browser: per-plane importers such as mpv and GStreamer can misinterpret the shared-buffer layout. |
 
 ## Firefox
 
@@ -160,22 +159,14 @@ LIBVA_MESSAGING_LEVEL=1
 If you're using the Snap version of Firefox, it will be unable to access the host version of the driver that is installed.
 
 ## Chrome
+Accelerated video decoding has been reported to work on Chrome version >= 129 with NVIDIA driver version >= 565.57.01. It might work on slightly older versions of
+Chrome and/or NVIDIA driver, but glitches and bugs have been reported.
 
-This driver includes the Chromium-compatible single-buffer export path. For Chrome / Chromium based browsers, set `LIBVA_DRIVER_NAME=nvidia` and start the browser with flags similar to:
+These flags should suffice: `--enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiOnNvidiaGPUs,VaapiIgnoreDriverChecks`. Note that the [direct backend](#direct-backend) must be used.
 
-```sh
-LIBVA_DRIVER_NAME=nvidia NVD_SINGLE_BUFFER=1 google-chrome \
-  --enable-features=AcceleratedVideoDecodeLinuxGL,VaapiOnNvidiaGPUs \
-  --ignore-gpu-blocklist \
-  --use-gl=angle --use-angle=gl
-```
+  On Wayland, also try `--ozone-platform=wayland` or `--ozone-platform-hint=auto`.
 
-On Wayland, also try `--ozone-platform=wayland` or `--ozone-platform-hint=auto`.
-
-`NVD_SINGLE_BUFFER=1` makes all planes share one DRM modifier, avoiding Chromium's
-modifier CHECK on small YUV surfaces (see [#474](https://github.com/elFarto/nvidia-vaapi-driver/issues/474)).
-Keep this setting local to the browser: per-plane importers such as mpv and
-GStreamer can misinterpret the shared-buffer layout.
+While there is no official support, there is a community of users. If you encounter problems, you could leave a comment [here](../../issues/5).
 
 ## MPV
 
