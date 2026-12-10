@@ -779,7 +779,7 @@ static bool acquirePictureIdxLocked(NVDriver *drv, NVContext *nvCtx, NVSurface *
     return true;
 }
 
-static void waitSurfaceResolved(NVSurface *surface);
+static void waitSurfaceResolved(NVDriver *drv, NVSurface *surface);
 
 static cudaVideoCodec vaToCuCodec(VAProfile profile) {
     for (const NVCodec *c = __start_nvd_codecs; c < __stop_nvd_codecs; c++) {
@@ -1747,7 +1747,23 @@ void nvSetSurfaceResolving(NVSurface *surface, bool resolving) {
     setSurfaceResolving(surface, resolving);
 }
 
-static void waitSurfaceResolved(NVSurface *surface) {
+//call with the context current, after queueing the writes and before clearing the resolving flags
+bool nvSurfaceRecordWrites(NVDriver *drv, NVSurface *surface) {
+    BackingImage *img = surfaceSyncBackingImage(surface);
+    bool recorded = false;
+    if (img != NULL && img->syncInitialized) {
+        pthread_mutex_lock(&img->mutex);
+        if (img->writesDone == NULL &&
+            CHECK_CUDA_RESULT(drv->cu->cuEventCreate(&img->writesDone, CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING))) {
+            img->writesDone = NULL;
+        }
+        recorded = img->writesDone != NULL && !CHECK_CUDA_RESULT(drv->cu->cuEventRecord(img->writesDone, 0));
+        pthread_mutex_unlock(&img->mutex);
+    }
+    return recorded || !CHECK_CUDA_RESULT(drv->cu->cuStreamSynchronize(0));
+}
+
+static void waitSurfaceResolved(NVDriver *drv, NVSurface *surface) {
     if (surface == NULL) {
         return;
     }
@@ -1767,11 +1783,18 @@ static void waitSurfaceResolved(NVSurface *surface) {
     while (img->resolving) {
         pthread_cond_wait(&img->cond, &img->mutex);
     }
+    CUevent writesDone = img->writesDone;
     pthread_mutex_unlock(&img->mutex);
+
+    //the flags only say the writes were queued, wait for them to finish
+    if (writesDone != NULL && !CHECK_CUDA_RESULT(cu->cuCtxPushCurrent(drv->cudaContext))) {
+        CHECK_CUDA_RESULT(cu->cuEventSynchronize(writesDone));
+        CHECK_CUDA_RESULT(cu->cuCtxPopCurrent(NULL));
+    }
 }
 
 static void detachBackingImageFromSurface(NVDriver *drv, NVSurface *surface) {
-    waitSurfaceResolved(surface);
+    waitSurfaceResolved(drv, surface);
     drv->backend->detachBackingImageFromSurface(drv, surface);
 }
 
@@ -2875,10 +2898,8 @@ static bool convertNV12ToARGBCuda(NVDriver *drv, BackingImage *srcImg, BackingIm
         .Height = uvHeight
     };
     // Queue the two input copies async on stream 0; the kernel below runs on
-    // the same stream so it observes them in order, and the frame is fully
-    // synchronised before we signal completion (cuStreamSynchronize for an
-    // external dst, or the synchronous ARGB copy-back otherwise). This drops two
-    // host-side blocking waits per converted frame.
+    // the same stream so it observes them in order. This drops two host-side
+    // blocking waits per converted frame.
     if (CHECK_CUDA_RESULT(drv->cu->cuMemcpy2DAsync(&yCpy, 0)) ||
         CHECK_CUDA_RESULT(drv->cu->cuMemcpy2DAsync(&uvCpy, 0))) {
         goto fail;
@@ -2959,8 +2980,6 @@ static bool convertNV12ToARGBCuda(NVDriver *drv, BackingImage *srcImg, BackingIm
         if (CHECK_CUDA_RESULT(drv->cu->cuMemcpy2D(&argbCpy))) {
             goto fail;
         }
-    } else if (CHECK_CUDA_RESULT(drv->cu->cuStreamSynchronize(0))) {
-        goto fail;
     }
 
     pthread_mutex_unlock(&drv->exportMutex);
@@ -3137,7 +3156,7 @@ static bool copySurfaceBackingImage(NVDriver *drv, NVSurface *src, NVSurface *ds
         return false;
     }
 
-    waitSurfaceResolved(src);
+    waitSurfaceResolved(drv, src);
 
     CHECK_CUDA_RESULT_RETURN(cu->cuCtxPushCurrent(drv->cudaContext), (setSurfaceResolving(dst, false), false));
     bool realised = drv->backend->realiseSurface(drv, src) && drv->backend->realiseSurface(drv, dst);
@@ -3171,6 +3190,7 @@ static bool copySurfaceBackingImage(NVDriver *drv, NVSurface *src, NVSurface *ds
             colorMatrixName(matrix), matrix->vToR, matrix->uToG, matrix->vToG, matrix->uToB,
             sampleInfo.sampleShift, sampleInfo.yScale, sampleInfo.yOffset, sampleInfo.uvOffset, sampleInfo.valueShift);
         bool ret = convertNV12ToARGB(drv, srcImg, dstImg, srcRegion.width, srcRegion.height, matrix, sampleInfo);
+        ret = ret && nvSurfaceRecordWrites(drv, dst);
         bool popFailed = CHECK_CUDA_RESULT(cu->cuCtxPopCurrent(NULL));
         if (!ret || popFailed) {
             setSurfaceResolving(dst, false);
@@ -3207,6 +3227,7 @@ static bool copySurfaceBackingImage(NVDriver *drv, NVSurface *src, NVSurface *ds
             CHECK_CUDA_RESULT(drv->cu->cuMemcpy2DAsync(&cpy, 0));
         }
     }
+    nvSurfaceRecordWrites(drv, dst);
     CHECK_CUDA_RESULT_RETURN(cu->cuCtxPopCurrent(NULL), (setSurfaceResolving(dst, false), false));
 
 done:
@@ -3255,7 +3276,7 @@ static VAStatus nvBeginPicture(
         }
         nvCtx->activeVideoProcCalls++;
         pthread_mutex_unlock(&drv->objectCreationMutex);
-        waitSurfaceResolved(surface);
+        waitSurfaceResolved(drv, surface);
         pthread_mutex_lock(&drv->objectCreationMutex);
         if (nvCtx->videoProcDestroying || surface->destroying) {
             bool destroying = nvCtx->videoProcDestroying;
@@ -3290,7 +3311,7 @@ static VAStatus nvBeginPicture(
         // The old resolver may still be using the surface even if it has not
         // allocated a backing image yet. Wait before changing its picture index
         // or assigning it to another decoder.
-        waitSurfaceResolved(surface);
+        waitSurfaceResolved(drv, surface);
         //this surface was last used on a different context, we need to free up the backing image (it might not be the correct size)
         if (surface->backingImage != NULL) {
             detachBackingImageFromSurface(drv, surface);
@@ -3547,7 +3568,7 @@ static VAStatus nvEndPicture(
     if (nvCtx->decoderHasDecoded && nvDisplayAreaNeedsUpdate(nvCtx)) {
         //frames already queued were decoded for the old size and are cropped
         //when they are mapped, so let them finish before changing the display area
-        waitSurfaceResolved(nvCtx->lastQueuedSurface);
+        waitSurfaceResolved(drv, nvCtx->lastQueuedSurface);
         nvApplyRequestedDisplayArea(nvCtx);
     }
     CUresult result = cv->cuvidDecodePicture(nvCtx->decoder, picParams);
@@ -3656,7 +3677,7 @@ static VAStatus nvSyncSurface(
 
     //LOG("Syncing on surface: %d (%p)", surface->pictureIdx, surface);
 
-    waitSurfaceResolved(surface);
+    waitSurfaceResolved(drv, surface);
 
     //LOG("Surface %d resolved (%p)", surface->pictureIdx, surface);
 
@@ -4419,7 +4440,7 @@ static VAStatus nvExportSurfaceHandle(
 
     //LOG("Exporting surface: %d (%p)", surface->pictureIdx, surface);
 
-    waitSurfaceResolved(surface);
+    waitSurfaceResolved(drv, surface);
 
     CHECK_CUDA_RESULT_RETURN(cu->cuCtxPushCurrent(drv->cudaContext), VA_STATUS_ERROR_OPERATION_FAILED);
 

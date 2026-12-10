@@ -529,6 +529,7 @@ static bool copyFrameToSurface(NVDriver *drv, CUdeviceptr ptr, NVSurface *surfac
         .WidthInBytes = surface->width * bpp
     };
     CHECK_CUDA_RESULT_RETURN(drv->cu->cuMemcpy2D(&cpy2), false);
+    nvSurfaceRecordWrites(drv, surface);
 
     //notify anyone waiting for us to be resolved
     pthread_mutex_lock(&surface->mutex);
