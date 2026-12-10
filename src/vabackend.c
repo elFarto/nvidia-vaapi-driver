@@ -2,6 +2,7 @@
 
 #include "vabackend.h"
 #include "backend-common.h"
+#include "kernels.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -11,15 +12,19 @@
 #include <malloc.h>
 #include <fcntl.h>
 #include <sys/param.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 
 #include <va/va_backend.h>
 #include <va/va_drmcommon.h>
+#include <va/va_vpp.h>
 
 #include <drm_fourcc.h>
 
 #include <unistd.h>
 #include <sys/types.h>
 #include <stdarg.h>
+#include <dlfcn.h>
 
 #include <time.h>
 
@@ -29,6 +34,10 @@
 
 #ifndef __has_include
 #define __has_include(x) 0
+#endif
+
+#ifndef CU_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_FD
+#define CU_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_FD ((CUexternalMemoryHandleType)7)
 #endif
 
 #if __has_include(<pthread_np.h>)
@@ -52,7 +61,7 @@
 #endif
 #endif
 
-static pid_t nv_gettid(void)
+pid_t nv_gettid(void)
 {
 #if HAVE_GETTID
     return gettid();
@@ -72,6 +81,32 @@ extern const NVCodec __start_nvd_codecs[];
 extern const NVCodec __stop_nvd_codecs[];
 
 static FILE *LOG_OUTPUT;
+static FILE *STATS_OUTPUT;
+static bool LOG_DEBUG_ENABLED;
+static bool SINGLE_BUFFER_FORCED;
+
+// Destination for the statistics dump: the dedicated stats log if one was opened
+// (NVD_STATS_LOG), otherwise the regular log stream. Used by the stats subsystem.
+FILE *nvStatsOutput(void) {
+    return STATS_OUTPUT != NULL ? STATS_OUTPUT : LOG_OUTPUT;
+}
+
+// Fallback byte ceiling for the detached backing-image cache when the GPU's
+// total VRAM cannot be queried. When it can, the default scales with the
+// device instead: totalVram/64 (~1.6%), clamped to [64 MiB, 512 MiB]. The
+// image-count limit below is the primary bound (it matches the cache's
+// purpose: keep the last N frames alive across a stream switch, whatever
+// their resolution); the byte ceiling is a safety net so those N frames
+// can't pin an outsized share of a small card's VRAM.
+static const uint64_t DEFAULT_MAX_DETACHED_BACKING_IMAGE_BYTES = 128ULL * 1024ULL * 1024ULL;
+// How many 5s windows destroyContext() waits for a resolve thread to exit. The
+// thread drains its queue before exiting, so one window can be too short on a
+// loaded GPU; giving up means nvTerminate() has to abandon the whole driver
+// instance, which is a far worse outcome than waiting a little longer.
+#define RESOLVE_THREAD_JOIN_ATTEMPTS 6
+static const uint64_t MIN_DYNAMIC_DETACHED_BACKING_IMAGE_BYTES = 64ULL * 1024ULL * 1024ULL;
+static const uint64_t MAX_DYNAMIC_DETACHED_BACKING_IMAGE_BYTES = 512ULL * 1024ULL * 1024ULL;
+static const uint32_t DEFAULT_MAX_DETACHED_BACKING_IMAGES = 16;
 
 static int gpu = -1;
 static enum {
@@ -89,6 +124,7 @@ const NVFormatInfo formatsInfo[] =
 #if VA_CHECK_VERSION(1, 20, 0)
     [NV_FORMAT_Q416] = {2, 3, DRM_FORMAT_INVALID,  true,  true,  {{1, DRM_FORMAT_R16,      {0,0}}, {1, DRM_FORMAT_R16,    {0,0}}, {1, DRM_FORMAT_R16,{0,0}}}, {VA_FOURCC_Q416, VA_LSB_FIRST,   48, 0,0,0,0,0}},
 #endif
+    [NV_FORMAT_ARGB] = {1, 1, VA_FOURCC_ARGB,      false, false, {{4, DRM_FORMAT_ARGB8888, {0,0}}},                            {VA_FOURCC_ARGB, VA_LSB_FIRST,   32, 0,0,0,0,0}},
 };
 
 static NVFormat nvFormatFromVaFormat(uint32_t fourcc) {
@@ -98,6 +134,95 @@ static NVFormat nvFormatFromVaFormat(uint32_t fourcc) {
         }
     }
     return NV_FORMAT_NONE;
+}
+
+static bool isRgbFourcc(uint32_t fourcc) {
+    return fourcc == VA_FOURCC_ARGB ||
+           fourcc == VA_FOURCC_XRGB ||
+           fourcc == VA_FOURCC_ABGR ||
+           fourcc == VA_FOURCC_XBGR ||
+           fourcc == VA_FOURCC_RGBA ||
+           fourcc == VA_FOURCC_RGBX ||
+           fourcc == VA_FOURCC_BGRA ||
+           fourcc == VA_FOURCC_BGRX;
+}
+
+static NVFormat nvFormatFromSurfaceFourcc(uint32_t fourcc) {
+    if (isRgbFourcc(fourcc)) {
+        return NV_FORMAT_ARGB;
+    }
+    return nvFormatFromVaFormat(fourcc);
+}
+
+static const char *fourccString(uint32_t fourcc, char out[5]) {
+    out[0] = (char) (fourcc & 0xff);
+    out[1] = (char) ((fourcc >> 8) & 0xff);
+    out[2] = (char) ((fourcc >> 16) & 0xff);
+    out[3] = (char) ((fourcc >> 24) & 0xff);
+    out[4] = '\0';
+    return out;
+}
+
+static void cacheBackingImageFdStat(BackingImage *img, int index) {
+    if (img == NULL || index < 0 || index >= 4 || img->fds[index] < 0) {
+        return;
+    }
+
+    struct stat s;
+    if (fstat(img->fds[index], &s) == 0) {
+        img->st_dev[index] = s.st_dev;
+        img->st_ino[index] = s.st_ino;
+    }
+}
+
+static bool backingImageFdMatchesStat(const BackingImage *img, const struct stat *fdStat, int index) {
+    return img->fds[index] >= 0 &&
+           img->st_dev[index] == fdStat->st_dev &&
+           img->st_ino[index] == fdStat->st_ino;
+}
+
+static bool backingImageFormatMatchesImport(NVFormat backingFormat, NVFormat importFormat) {
+    if (backingFormat == importFormat) {
+        return true;
+    }
+    // direct_fillExportDescriptor() exports 12-bit P012 surfaces under the
+    // DRM_FORMAT_P016 fourcc (same 2-plane 16-bit semi-planar layout). Allow
+    // clients to re-import them using that exported fourcc.
+    return backingFormat == NV_FORMAT_P012 && importFormat == NV_FORMAT_P016;
+}
+
+static bool backingImageMatchesImport(BackingImage *img, const struct stat *fdStat, NVFormat format, uint32_t width, uint32_t height) {
+    if (img == NULL || img->isExternalBuffer || img->borrowedCudaResources ||
+        !backingImageFormatMatchesImport(img->format, format) ||
+        img->width != width || img->height != height) {
+        return false;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (backingImageFdMatchesStat(img, fdStat, i)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static BackingImage *retainBackingImageByFd(NVDriver *drv, int fd, NVFormat format, uint32_t width, uint32_t height) {
+    struct stat fdStat;
+    if (fd < 0 || fstat(fd, &fdStat) != 0) {
+        return NULL;
+    }
+
+    BackingImage *ret = NULL;
+    pthread_mutex_lock(&drv->imagesMutex);
+    ARRAY_FOR_EACH(BackingImage*, img, &drv->images)
+        if (backingImageMatchesImport(img, &fdStat, format, width, height)) {
+            ret = img;
+            atomic_fetch_add(&ret->borrowCount, 1);
+            break;
+        }
+    END_FOR_EACH
+    pthread_mutex_unlock(&drv->imagesMutex);
+
+    return ret;
 }
 
 __attribute__ ((constructor))
@@ -111,6 +236,25 @@ static void init() {
             if (LOG_OUTPUT == NULL) {
                 LOG_OUTPUT = stdout;
             }
+        }
+    }
+    char *nvdLogVerbose = getenv("NVD_LOG_VERBOSE");
+    LOG_DEBUG_ENABLED = nvdLogVerbose != NULL && strcmp(nvdLogVerbose, "0") != 0;
+    // Global toggle read once here (like every other NVD_* env) instead of via a
+    // getenv on each surface allocation in the direct backend.
+    SINGLE_BUFFER_FORCED = getenv("NVD_SINGLE_BUFFER") != NULL;
+    char *nvdStats = getenv("NVD_STATS");
+    if (nvdStats != NULL && strcmp(nvdStats, "0") != 0) {
+        char *nvdStatsLog = getenv("NVD_STATS_LOG");
+        if (nvdStatsLog != NULL) {
+            STATS_OUTPUT = fopen(nvdStatsLog, "a");
+            if (STATS_OUTPUT == NULL) {
+                STATS_OUTPUT = stdout;
+            }
+        } else if (LOG_OUTPUT != NULL) {
+            STATS_OUTPUT = LOG_OUTPUT;
+        } else {
+            STATS_OUTPUT = stdout;
         }
     }
 
@@ -133,6 +277,7 @@ static void init() {
         }
     }
 
+#ifdef __linux__
     //try to detect the Firefox sandbox and skip loading CUDA if detected
     int fd = open("/proc/version", O_RDONLY);
     if (fd < 0) {
@@ -147,6 +292,7 @@ static void init() {
         //continue as normal
         close(fd);
     }
+#endif
 
     //initialise the CUDA and NVDEC functions
     int ret = cuda_load_functions(&cu, NULL);
@@ -203,6 +349,75 @@ void logger(const char *filename, const char *function, int line, const char *ms
     fflush(LOG_OUTPUT);
 }
 
+bool nvdLogDebugEnabled(void) {
+    return LOG_DEBUG_ENABLED;
+}
+
+bool nvdSingleBufferForced(void) {
+    return SINGLE_BUFFER_FORCED;
+}
+
+static uint64_t parseEnvU64(const char *name, uint64_t fallback) {
+    const char *value = getenv(name);
+    if (value == NULL || value[0] == '\0') {
+        return fallback;
+    }
+
+    char *end = NULL;
+    unsigned long long parsed = strtoull(value, &end, 10);
+    if (end == value || *end != '\0') {
+        LOG("Ignoring invalid %s=%s", name, value);
+        return fallback;
+    }
+
+    return parsed;
+}
+
+// Default byte ceiling for the detached backing-image cache, derived from the
+// GPU's total VRAM: totalVram/64 clamped to [64 MiB, 512 MiB]. Computed once at
+// init (deterministic per machine) -- deliberately NOT from *free* VRAM, which
+// is a device-wide value shared with every other process and would make the
+// cache size race with whatever else the GPU is running. ffnvcodec's loader
+// doesn't expose cuDeviceTotalMem, so resolve it from the already-loaded
+// libcuda; if anything fails, fall back to the fixed default.
+static uint64_t defaultMaxDetachedBackingImageBytes(int cudaGpuId) {
+    typedef CUresult CUDAAPI tcuDeviceTotalMem_l(size_t *bytes, CUdevice dev);
+
+    if (cu == NULL || cu->cuDeviceGet == NULL) {
+        return DEFAULT_MAX_DETACHED_BACKING_IMAGE_BYTES;
+    }
+
+    // libcuda is already loaded by cuda_load_functions; RTLD_NOLOAD just takes
+    // another reference to it without touching the filesystem.
+    void *libcuda = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
+    if (libcuda == NULL) {
+        libcuda = dlopen("libcuda.so.1", RTLD_NOW);
+    }
+    if (libcuda == NULL) {
+        return DEFAULT_MAX_DETACHED_BACKING_IMAGE_BYTES;
+    }
+
+    uint64_t ret = DEFAULT_MAX_DETACHED_BACKING_IMAGE_BYTES;
+    tcuDeviceTotalMem_l *deviceTotalMem = (tcuDeviceTotalMem_l *) dlsym(libcuda, "cuDeviceTotalMem_v2");
+    CUdevice dev = 0;
+    size_t totalVram = 0;
+    if (deviceTotalMem != NULL &&
+        cu->cuDeviceGet(&dev, cudaGpuId >= 0 ? cudaGpuId : 0) == CUDA_SUCCESS &&
+        deviceTotalMem(&totalVram, dev) == CUDA_SUCCESS && totalVram > 0) {
+        ret = totalVram / 64;
+        if (ret < MIN_DYNAMIC_DETACHED_BACKING_IMAGE_BYTES) {
+            ret = MIN_DYNAMIC_DETACHED_BACKING_IMAGE_BYTES;
+        } else if (ret > MAX_DYNAMIC_DETACHED_BACKING_IMAGE_BYTES) {
+            ret = MAX_DYNAMIC_DETACHED_BACKING_IMAGE_BYTES;
+        }
+        LOG("Detached backing-image cache ceiling: %llu bytes (total VRAM %zu bytes)",
+            (unsigned long long) ret, totalVram);
+    }
+
+    dlclose(libcuda);
+    return ret;
+}
+
 bool checkCudaErrors(CUresult err, const char *file, const char *function, const int line) {
     if (CUDA_SUCCESS != err) {
         const char *errStr = NULL;
@@ -240,29 +455,29 @@ static void freeBuffer(AppendableBuffer *ab) {
   }
 }
 
-static Object allocateObject(NVDriver *drv, ObjectType type, int allocatePtrSize) {
+static Object allocateObject(NVDriver *drv, ObjectType type, size_t allocatePtrSize) {
     Object newObj = (Object) calloc(1, sizeof(struct Object_t));
 
     newObj->type = type;
-    newObj->id = (++drv->nextObjId);
 
     if (allocatePtrSize > 0) {
         newObj->obj = calloc(1, allocatePtrSize);
     }
 
     pthread_mutex_lock(&drv->objectCreationMutex);
+    newObj->id = (++drv->nextObjId);
     add_element(&drv->objects, newObj);
     pthread_mutex_unlock(&drv->objectCreationMutex);
 
     return newObj;
 }
 
-static Object getObject(NVDriver *drv, VAGenericID id) {
+static Object getObject(NVDriver *drv, ObjectType type, VAGenericID id) {
     Object ret = NULL;
     if (id != VA_INVALID_ID) {
         pthread_mutex_lock(&drv->objectCreationMutex);
         ARRAY_FOR_EACH(Object, o, &drv->objects)
-            if (o->id == id) {
+            if (o->id == id && o->type == type) {
                 ret = o;
                 break;
             }
@@ -272,9 +487,9 @@ static Object getObject(NVDriver *drv, VAGenericID id) {
     return ret;
 }
 
-static void* getObjectPtr(NVDriver *drv, VAGenericID id) {
+static void* getObjectPtr(NVDriver *drv, ObjectType type, VAGenericID id) {
     if (id != VA_INVALID_ID) {
-        Object o = getObject(drv, id);
+        Object o = getObject(drv, type, id);
         if (o != NULL) {
             return o->obj;
         }
@@ -282,12 +497,20 @@ static void* getObjectPtr(NVDriver *drv, VAGenericID id) {
     return NULL;
 }
 
-static Object getObjectByPtr(NVDriver *drv, void *ptr) {
+NVSurface *nvGetSurface(NVDriver *drv, VASurfaceID id) {
+    return getObjectPtr(drv, OBJECT_TYPE_SURFACE, id);
+}
+
+NVBuffer *nvGetBuffer(NVDriver *drv, VABufferID id) {
+    return getObjectPtr(drv, OBJECT_TYPE_BUFFER, id);
+}
+
+static Object getObjectByPtr(NVDriver *drv, ObjectType type, void *ptr) {
     Object ret = NULL;
     if (ptr != NULL) {
         pthread_mutex_lock(&drv->objectCreationMutex);
         ARRAY_FOR_EACH(Object, o, &drv->objects)
-            if (o->obj == ptr) {
+            if (o->obj == ptr && o->type == type) {
                 ret = o;
                 break;
             }
@@ -295,6 +518,29 @@ static Object getObjectByPtr(NVDriver *drv, void *ptr) {
         pthread_mutex_unlock(&drv->objectCreationMutex);
     }
     return ret;
+}
+static void setSurfaceResolving(NVSurface *surface, bool resolving);
+
+// Requires drv->objectCreationMutex to be held by the caller.
+//
+// This used to take the lock itself, but every caller already held it, so the
+// nested acquisition only worked because objectCreationMutex is
+// PTHREAD_MUTEX_RECURSIVE. Make that mutex an ordinary one and the next
+// self-deadlock would hang a vaDestroyContext/vaTerminate. Naming the
+// requirement and keeping the body lock-free makes the constraint visible and
+// keeps the function usable if the mutex type is ever changed. deleteObject()
+// below has the same contract.
+static void finishContextSurfacesLocked(NVDriver *drv, VAContextID context) {
+    // A resolver can exit without publishing a frame. Once it has joined,
+    // release every remaining waiter through the normal condition broadcasts.
+    ARRAY_FOR_EACH(Object, o, &drv->objects)
+        if (o->type == OBJECT_TYPE_SURFACE) {
+            NVSurface *surface = (NVSurface*) o->obj;
+            if (surface->contextId == context) {
+                setSurfaceResolving(surface, false);
+            }
+        }
+    END_FOR_EACH
 }
 
 static void deleteObject(NVDriver *drv, VAGenericID id) {
@@ -315,64 +561,225 @@ static void deleteObject(NVDriver *drv, VAGenericID id) {
     pthread_mutex_unlock(&drv->objectCreationMutex);
 }
 
-static bool destroyContext(NVDriver *drv, NVContext *nvCtx) {
-    CHECK_CUDA_RESULT_RETURN(cu->cuCtxPushCurrent(drv->cudaContext), false);
+static bool destroyContext(NVContext *nvCtx) {
+    // Join on whether the resolve thread was actually started, not on decoder !=
+    // NULL: a decode context whose decoder was destroyed and failed to recreate
+    // (recreateDecoderForSurface) leaves decoder == NULL with the resolve thread
+    // still running. Guarding on decoder would skip the join and free nvCtx out
+    // from under the live thread. VideoProc contexts never start the thread, so
+    // the flag stays false for them.
+    if (nvCtx->resolveThreadStarted) {
+        LOG("Signaling resolve thread to exit");
+        struct timespec timeout;
+        clock_gettime(CLOCK_REALTIME, &timeout);
+        timeout.tv_sec += 5;
+        pthread_mutex_lock(&nvCtx->resolveMutex);
+        nvCtx->exiting = true;
+        pthread_cond_signal(&nvCtx->resolveCondition);
+        pthread_mutex_unlock(&nvCtx->resolveMutex);
 
-    LOG("Signaling resolve thread to exit");
-    struct timespec timeout;
-    clock_gettime(CLOCK_REALTIME, &timeout);
-    timeout.tv_sec += 5;
-    nvCtx->exiting = true;
-    pthread_cond_signal(&nvCtx->resolveCondition);
-    LOG("Waiting for resolve thread to exit");
-    int ret = pthread_timedjoin_np(nvCtx->resolveThread, NULL, &timeout);
-    LOG("pthread_timedjoin_np finished with %d", ret);
+        // The thread now drains whatever is still queued before it exits, so a
+        // single 5s wait can be shorter than the remaining work on a loaded
+        // GPU. Give it several attempts: bailing out here is expensive, because
+        // nvTerminate() cannot free anything while the thread is still running
+        // and has to abandon the whole driver instance instead.
+        int ret;
+        int attempts = 0;
+        do {
+            LOG("Waiting for resolve thread to exit");
+            ret = pthread_timedjoin_np(nvCtx->resolveThread, NULL, &timeout);
+            if (ret != 0) {
+                clock_gettime(CLOCK_REALTIME, &timeout);
+                timeout.tv_sec += 5;
+            }
+            attempts++;
+        } while (ret != 0 && attempts < RESOLVE_THREAD_JOIN_ATTEMPTS);
+
+        LOG("Finished waiting for resolve thread with %d after %d attempt(s)", ret, attempts);
+        if (ret != 0) {
+            // Keep the context and its buffers alive while the resolver may
+            // still be using them. A later destroy attempt can retry the join.
+            return false;
+        }
+        nvCtx->resolveThreadStarted = false;
+    }
+    free(nvCtx->surfaceQueue);
+    nvCtx->surfaceQueue = NULL;
+
+    free(nvCtx->codecData);
+    nvCtx->codecData = NULL;
 
     freeBuffer(&nvCtx->sliceOffsets);
     freeBuffer(&nvCtx->bitstreamBuffer);
+    // videoProcCondition is initialised for every context, so destroy it for
+    // every context. Destroying it only for VideoProc entries leaked one
+    // condition variable per decode context.
+    pthread_cond_destroy(&nvCtx->videoProcCondition);
 
-    bool successful = true;
-    if (nvCtx->decoder != NULL) {
-      CUresult result = cv->cuvidDestroyDecoder(nvCtx->decoder);
-      if (result != CUDA_SUCCESS) {
-          LOG("cuvidDestroyDecoder failed: %d", result);
-          successful = false;
-      }
-    }
-    nvCtx->decoder = NULL;
-    CHECK_CUDA_RESULT_RETURN(cu->cuCtxPopCurrent(NULL), false);
-
-    return successful;
+    return true;
 }
 
-static void deleteAllObjects(NVDriver *drv) {
+// Called with objectCreationMutex held. A VideoProc call can wait for a source
+// produced by another context, so it must not hold that mutex while running.
+static void finishVideoProcCalls(NVDriver *drv, NVContext *nvCtx, VAContextID context) {
+    if (nvCtx->entrypoint != VAEntrypointVideoProc) {
+        return;
+    }
+    nvCtx->videoProcDestroying = true;
+    // Let an active blit finish before clearing its target. Then wake any
+    // BeginPicture call waiting for an earlier, unrendered VideoProc picture.
+    while (nvCtx->activeVideoProcRenders != 0) {
+        pthread_cond_wait(&nvCtx->videoProcCondition, &drv->objectCreationMutex);
+    }
+    finishContextSurfacesLocked(drv, context);
+    while (nvCtx->activeVideoProcCalls != 0) {
+        pthread_cond_wait(&nvCtx->videoProcCondition, &drv->objectCreationMutex);
+    }
+}
+
+static void endVideoProcCall(NVDriver *drv, NVContext *nvCtx, bool rendered) {
     pthread_mutex_lock(&drv->objectCreationMutex);
-    ARRAY_FOR_EACH(Object, o, &drv->objects)
-        LOG("Found object %d or type %d", o->id, o->type);
-        if (o->type == OBJECT_TYPE_CONTEXT) {
-            destroyContext(drv, (NVContext*) o->obj);
-            deleteObject(drv, o->id);
-        }
-    END_FOR_EACH
+    if (rendered) {
+        nvCtx->activeVideoProcRenders--;
+    }
+    nvCtx->activeVideoProcCalls--;
+    pthread_cond_broadcast(&nvCtx->videoProcCondition);
     pthread_mutex_unlock(&drv->objectCreationMutex);
 }
 
+static void finishDecodeCalls(NVDriver *drv, NVContext *nvCtx) {
+    nvCtx->decodeDestroying = true;
+    while (nvCtx->activeDecodeCalls != 0) {
+        pthread_cond_wait(&nvCtx->videoProcCondition, &drv->objectCreationMutex);
+    }
+}
+
+static void endDecodeCall(NVDriver *drv, NVContext *nvCtx) {
+    pthread_mutex_lock(&drv->objectCreationMutex);
+    nvCtx->activeDecodeCalls--;
+    pthread_cond_broadcast(&nvCtx->videoProcCondition);
+    pthread_mutex_unlock(&drv->objectCreationMutex);
+}
+
+static bool deleteAllObjects(NVDriver *drv) {
+    pthread_mutex_lock(&drv->objectCreationMutex);
+    ARRAY_FOR_EACH(Object, o, &drv->objects)
+        if (o->type == OBJECT_TYPE_CONTEXT) {
+            NVContext *nvCtx = (NVContext*) o->obj;
+            finishVideoProcCalls(drv, nvCtx, o->id);
+            if (nvCtx->entrypoint != VAEntrypointVideoProc) {
+                finishDecodeCalls(drv, nvCtx);
+            }
+            if (!destroyContext(nvCtx)) {
+                pthread_mutex_unlock(&drv->objectCreationMutex);
+                return false;
+            }
+            if (nvCtx->entrypoint != VAEntrypointVideoProc) {
+                finishContextSurfacesLocked(drv, o->id);
+            }
+        }
+    END_FOR_EACH
+
+    // Backing images still point to their surfaces. Release them only after all
+    // resolver threads have stopped, and before freeing the surface objects.
+    drv->backend->destroyAllBackingImage(drv);
+    while (drv->objects.size > 0) {
+        Object o = get_element_at(&drv->objects, 0);
+        deleteObject(drv, o->id);
+    }
+    pthread_mutex_unlock(&drv->objectCreationMutex);
+    return true;
+}
+
 NVSurface* nvSurfaceFromSurfaceId(NVDriver *drv, VASurfaceID surf) {
-    Object obj = getObject(drv, surf);
-    if (obj != NULL && obj->type == OBJECT_TYPE_SURFACE) {
+    Object obj = getObject(drv, OBJECT_TYPE_SURFACE, surf);
+    if (obj != NULL) {
         NVSurface *suf = (NVSurface*) obj->obj;
         return suf;
     }
     return NULL;
 }
 
+static void touchPictureIdx(NVDriver *drv, NVSurface *surface) {
+    __atomic_store_n(&surface->pictureIdxLastUsed,
+                     __atomic_add_fetch(&drv->pictureIdxUseCounter, 1, __ATOMIC_RELAXED),
+                     __ATOMIC_RELAXED);
+}
+
 int pictureIdxFromSurfaceId(NVDriver *drv, VASurfaceID surfId) {
     NVSurface *surf = nvSurfaceFromSurfaceId(drv, surfId);
     if (surf != NULL) {
+        //a reference frame counts as a use, so it isn't the first index reclaimed
+        if (surf->pictureIdx >= 0) {
+            touchPictureIdx(drv, surf);
+        }
         return surf->pictureIdx;
     }
     return -1;
 }
+
+// Requires drv->objectCreationMutex. Hands the surface's picture index back to
+// the context that assigned it. That isn't necessarily surface->contextId: a
+// VideoProc blit into the surface moves contextId without touching the index.
+static void releasePictureIdxLocked(NVDriver *drv, NVSurface *surface) {
+    if (surface->pictureIdx < 0) {
+        return;
+    }
+    ARRAY_FOR_EACH(Object, o, &drv->objects)
+        if (o->type == OBJECT_TYPE_CONTEXT) {
+            NVContext *nvCtx = (NVContext*) o->obj;
+            if (nvCtx->pictureIdxOwners[surface->pictureIdx] == surface) {
+                nvCtx->pictureIdxOwners[surface->pictureIdx] = NULL;
+            }
+        }
+    END_FOR_EACH
+    surface->pictureIdx = -1;
+}
+
+static bool isSurfaceResolving(NVSurface *surface) {
+    pthread_mutex_lock(&surface->mutex);
+    bool resolving = surface->resolving != 0;
+    pthread_mutex_unlock(&surface->mutex);
+    return resolving;
+}
+
+// Requires drv->objectCreationMutex. Gives the surface a picture index on nvCtx:
+// a free one if there is one, otherwise the one held longest without being
+// decoded into or referenced. VA-API doesn't say which surfaces a client still
+// needs, so the least recently used index is the one least likely to be
+// referenced again. A surface whose resolve is still pending keeps its index,
+// since the resolve thread maps the frame through it.
+static bool acquirePictureIdxLocked(NVDriver *drv, NVContext *nvCtx, NVSurface *surface) {
+    int idx = -1;
+    NVSurface *victim = NULL;
+    for (int i = 0; i < nvCtx->surfaceCount; i++) {
+        NVSurface *holder = nvCtx->pictureIdxOwners[i];
+        if (holder == NULL) {
+            idx = i;
+            victim = NULL;
+            break;
+        }
+        if ((victim == NULL || holder->pictureIdxLastUsed < victim->pictureIdxLastUsed) &&
+            !isSurfaceResolving(holder)) {
+            idx = i;
+            victim = holder;
+        }
+    }
+    if (idx < 0) {
+        return false;
+    }
+    if (victim != NULL) {
+        LOG_DEBUG("Reassigning picture index %d from surface %p to %p", idx, victim, surface);
+        victim->pictureIdx = -1;
+    }
+    nvCtx->pictureIdxOwners[idx] = surface;
+    nvCtx->pictureIdxAssigned = true;
+    surface->pictureIdx = idx;
+    touchPictureIdx(drv, surface);
+    return true;
+}
+
+static void waitSurfaceResolved(NVSurface *surface);
 
 static cudaVideoCodec vaToCuCodec(VAProfile profile) {
     for (const NVCodec *c = __start_nvd_codecs; c < __stop_nvd_codecs; c++) {
@@ -407,26 +814,38 @@ static bool doesGPUSupportCodec(cudaVideoCodec codec, int bitDepth, cudaVideoChr
 static void* resolveSurfaces(void *param) {
     NVContext *ctx = (NVContext*) param;
     NVDriver *drv = ctx->drv;
-    CHECK_CUDA_RESULT_RETURN(cu->cuCtxPushCurrent(drv->cudaContext), NULL);
+    if (CHECK_CUDA_RESULT(cu->cuCtxPushCurrent(drv->cudaContext))) {
+        pthread_mutex_lock(&ctx->resolveMutex);
+        ctx->resolveThreadFailed = true;
+        while (ctx->surfaceQueueReadIdx != ctx->surfaceQueueWriteIdx) {
+            NVSurface *surface = ctx->surfaceQueue[ctx->surfaceQueueReadIdx];
+            ctx->surfaceQueueReadIdx = (ctx->surfaceQueueReadIdx + 1) % ctx->surfaceQueueCapacity;
+            setSurfaceResolving(surface, false);
+        }
+        pthread_cond_broadcast(&ctx->resolveCondition);
+        pthread_mutex_unlock(&ctx->resolveMutex);
+        return NULL;
+    }
 
     LOG("[RT] Resolve thread for %p started", ctx);
-    while (!ctx->exiting) {
+    for (;;) {
         //wait for frame on queue
         pthread_mutex_lock(&ctx->resolveMutex);
-        while (ctx->surfaceQueueReadIdx == ctx->surfaceQueueWriteIdx) {
+        while (ctx->surfaceQueueReadIdx == ctx->surfaceQueueWriteIdx && !ctx->exiting) {
             pthread_cond_wait(&ctx->resolveCondition, &ctx->resolveMutex);
-            if (ctx->exiting) {
-                pthread_mutex_unlock(&ctx->resolveMutex);
-                goto out;
-            }
         }
-        pthread_mutex_unlock(&ctx->resolveMutex);
-        //find the last item
-        //LOG("Reading from queue: %d %d", ctx->surfaceQueueReadIdx, ctx->surfaceQueueWriteIdx);
+        //A context can be destroyed while FFmpeg still holds decoded frames.
+        //Resolve every queued surface before the decoder is destroyed so those
+        //frames retain their backing images for a later vaGetImage call.
+        if (ctx->surfaceQueueReadIdx == ctx->surfaceQueueWriteIdx) {
+            pthread_mutex_unlock(&ctx->resolveMutex);
+            goto out;
+        }
         NVSurface *surface = ctx->surfaceQueue[ctx->surfaceQueueReadIdx++];
-        if (ctx->surfaceQueueReadIdx >= SURFACE_QUEUE_SIZE) {
+        if (ctx->surfaceQueueReadIdx >= ctx->surfaceQueueCapacity) {
             ctx->surfaceQueueReadIdx = 0;
         }
+        pthread_mutex_unlock(&ctx->resolveMutex);
 
         CUdeviceptr deviceMemory = (CUdeviceptr) NULL;
         unsigned int pitch = 0;
@@ -439,25 +858,67 @@ static void* resolveSurfaces(void *param) {
         };
 
         //LOG("Mapping surface %d", surface->pictureIdx);
-        if (CHECK_CUDA_RESULT(cv->cuvidMapVideoFrame(ctx->decoder, surface->pictureIdx, &deviceMemory, &pitch, &procParams))) {
+        if (surface->decodeFailed || CHECK_CUDA_RESULT(cv->cuvidMapVideoFrame(ctx->decoder, surface->pictureIdx, &deviceMemory, &pitch, &procParams))) {
+            setSurfaceResolving(surface, false);
             continue;
         }
         //LOG("Mapped surface %d to %p (%d)", surface->pictureIdx, (void*)deviceMemory, pitch);
 
         //update cuarray
+        nvStatsIncrement(drv, NV_STAT_RESOLVE_FRAMES);
         drv->backend->exportCudaPtr(drv, deviceMemory, surface, pitch);
         //LOG("Surface %d exported", surface->pictureIdx);
         //unmap frame
+
         CHECK_CUDA_RESULT(cv->cuvidUnmapVideoFrame(ctx->decoder, deviceMemory));
     }
 out:
+    // Clear resolving flag on any surfaces still in the queue so that
+    // waitSurfaceResolved() doesn't hang if called after this thread exits.
+    // This can happen when the context is destroyed while surfaces are still
+    // in the resolve queue, then those surfaces are destroyed afterward.
+    pthread_mutex_lock(&ctx->resolveMutex);
+    while (ctx->surfaceQueueReadIdx != ctx->surfaceQueueWriteIdx) {
+        NVSurface *surface = ctx->surfaceQueue[ctx->surfaceQueueReadIdx++];
+        if (ctx->surfaceQueueReadIdx >= ctx->surfaceQueueCapacity) {
+            ctx->surfaceQueueReadIdx = 0;
+        }
+        setSurfaceResolving(surface, false);
+    }
+    pthread_mutex_unlock(&ctx->resolveMutex);
+
+    //release the decoder here to prevent multiple threads attempting it
+    if (ctx->decoder != NULL) {
+        CUresult result = cv->cuvidDestroyDecoder(ctx->decoder);
+        ctx->decoder = NULL;
+        if (result != CUDA_SUCCESS) {
+            LOG("cuvidDestroyDecoder failed: %d", result);
+        }
+    }
     LOG("[RT] Resolve thread for %p exiting", ctx);
     return NULL;
 }
 
 
-#define MAX_PROFILES 32
 static VAStatus nvQueryConfigProfiles(
+        VADriverContextP ctx,
+        VAProfile *profile_list,	/* out */
+        int *num_profiles			/* out */
+    )
+{
+    NVDriver *drv = (NVDriver*) ctx->pDriverData;
+
+    //now filter out the codecs we don't support
+    for (int i = 0; i < drv->profileCount; i++) {
+        profile_list[i] = drv->profiles[i];
+    }
+
+    *num_profiles = drv->profileCount;
+
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus nvQueryConfigProfiles2(
         VADriverContextP ctx,
         VAProfile *profile_list,	/* out */
         int *num_profiles			/* out */
@@ -567,6 +1028,8 @@ static VAStatus nvQueryConfigProfiles(
         }
     }
 
+    profile_list[profiles++] = VAProfileNone;
+
     *num_profiles = profiles;
 
     CHECK_CUDA_RESULT_RETURN(cu->cuCtxPopCurrent(NULL), VA_STATUS_ERROR_OPERATION_FAILED);
@@ -581,6 +1044,12 @@ static VAStatus nvQueryConfigEntrypoints(
         int *num_entrypoints			/* out */
     )
 {
+    if (profile == VAProfileNone) {
+        entrypoint_list[0] = VAEntrypointVideoProc;
+        *num_entrypoints = 1;
+        return VA_STATUS_SUCCESS;
+    }
+
     entrypoint_list[0] = VAEntrypointVLD;
     *num_entrypoints = 1;
 
@@ -595,11 +1064,30 @@ static VAStatus nvGetConfigAttributes(
         int num_attribs
     )
 {
+    if (entrypoint == VAEntrypointVideoProc && profile == VAProfileNone) {
+        NVDriver *drv = (NVDriver*) ctx->pDriverData;
+        for (int i = 0; i < num_attribs; i++) {
+            if (attrib_list[i].type == VAConfigAttribRTFormat) {
+                attrib_list[i].value = VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_RGB32;
+                if (drv->supports16BitSurface) {
+                    attrib_list[i].value |= VA_RT_FORMAT_YUV420_10;
+                }
+            } else {
+                LOG("unhandled vpp config attribute: %d", attrib_list[i].type);
+            }
+        }
+        return VA_STATUS_SUCCESS;
+    }
+
+    if (entrypoint != VAEntrypointVLD) {
+        return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
+    }
+
     NVDriver *drv = (NVDriver*) ctx->pDriverData;
     if (vaToCuCodec(profile) == cudaVideoCodec_NONE) {
         return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
     }
-    LOG("Got here with profile: %d == %d", profile, vaToCuCodec(profile));
+    //LOG("Got here with profile: %d == %d", profile, vaToCuCodec(profile));
 
     for (int i = 0; i < num_attribs; i++)
     {
@@ -667,8 +1155,21 @@ static VAStatus nvCreateConfig(
     )
 {
     NVDriver *drv = (NVDriver*) ctx->pDriverData;
-    LOG("got profile: %d with %d attributes", profile, num_attribs);
+    //LOG("got profile: %d with %d attributes", profile, num_attribs);
     cudaVideoCodec cudaCodec = vaToCuCodec(profile);
+
+    if (entrypoint == VAEntrypointVideoProc && profile == VAProfileNone) {
+        Object obj = allocateObject(drv, OBJECT_TYPE_CONFIG, sizeof(NVConfig));
+        NVConfig *cfg = (NVConfig*) obj->obj;
+        cfg->profile = profile;
+        cfg->entrypoint = entrypoint;
+        cfg->cudaCodec = cudaVideoCodec_NONE;
+        cfg->chromaFormat = cudaVideoChromaFormat_420;
+        cfg->surfaceFormat = cudaVideoSurfaceFormat_NV12;
+        cfg->bitDepth = 8;
+        *config_id = obj->id;
+        return VA_STATUS_SUCCESS;
+    }
 
     if (cudaCodec == cudaVideoCodec_NONE) {
         //we don't support this yet
@@ -687,14 +1188,21 @@ static VAStatus nvCreateConfig(
     cfg->entrypoint = entrypoint;
 
     //this will contain all the attributes the client cares about
-    for (int i = 0; i < num_attribs; i++) {
-      LOG("got config attrib: %d %d %d", i, attrib_list[i].type, attrib_list[i].value);
-    }
+    //for (int i = 0; i < num_attribs; i++) {
+    //  LOG("got config attrib: %d %d %d", i, attrib_list[i].type, attrib_list[i].value);
+    //}
 
     cfg->cudaCodec = cudaCodec;
     cfg->chromaFormat = cudaVideoChromaFormat_420;
     cfg->surfaceFormat = cudaVideoSurfaceFormat_NV12;
     cfg->bitDepth = 8;
+    uint32_t rtFormat = 0;
+    for (int i = 0; i < num_attribs; i++) {
+        if (attrib_list[i].type == VAConfigAttribRTFormat) {
+            rtFormat = attrib_list[i].value;
+            break;
+        }
+    }
 
     if (drv->supports16BitSurface) {
         switch(cfg->profile) {
@@ -712,18 +1220,13 @@ static VAStatus nvCreateConfig(
             // configuration is appropriate. If a format is not required here, the caller
             // must pass render targets to createContext so we can use those to establish
             // the surface format and bit depth.
-            if (num_attribs > 0 && attrib_list[0].type == VAConfigAttribRTFormat) {
-                switch(attrib_list[0].value) {
-                case VA_RT_FORMAT_YUV420_12:
+            if (rtFormat != 0) {
+                if ((rtFormat & VA_RT_FORMAT_YUV420_12) != 0) {
                     cfg->surfaceFormat = cudaVideoSurfaceFormat_P016;
                     cfg->bitDepth = 12;
-                    break;
-                case VA_RT_FORMAT_YUV420_10:
+                } else if ((rtFormat & VA_RT_FORMAT_YUV420_10) != 0) {
                     cfg->surfaceFormat = cudaVideoSurfaceFormat_P016;
                     cfg->bitDepth = 10;
-                    break;
-                default:
-                    break;
                 }
             } else {
                 if (cfg->profile == VAProfileVP9Profile2) {
@@ -770,25 +1273,19 @@ static VAStatus nvCreateConfig(
             // configuration is appropriate. If a format is not required here, the caller
             // must pass render targets to createContext so we can use those to establish
             // the surface format and bit depth.
-            if (num_attribs > 0 && attrib_list[0].type == VAConfigAttribRTFormat) {
-                switch(attrib_list[0].value) {
-                case VA_RT_FORMAT_YUV444_12:
+            if (rtFormat != 0) {
+                if ((rtFormat & VA_RT_FORMAT_YUV444_12) != 0) {
                     cfg->surfaceFormat = cudaVideoSurfaceFormat_YUV444_16Bit;
                     cfg->chromaFormat = cudaVideoChromaFormat_444;
                     cfg->bitDepth = 12;
-                    break;
-                case VA_RT_FORMAT_YUV444_10:
+                } else if ((rtFormat & VA_RT_FORMAT_YUV444_10) != 0) {
                     cfg->surfaceFormat = cudaVideoSurfaceFormat_YUV444_16Bit;
                     cfg->chromaFormat = cudaVideoChromaFormat_444;
                     cfg->bitDepth = 10;
-                    break;
-                case VA_RT_FORMAT_YUV444:
+                } else if ((rtFormat & VA_RT_FORMAT_YUV444) != 0) {
                     cfg->surfaceFormat = cudaVideoSurfaceFormat_YUV444;
                     cfg->chromaFormat = cudaVideoChromaFormat_444;
                     cfg->bitDepth = 8;
-                    break;
-                default:
-                    break;
                 }
             } else {
                 if (cfg->profile == VAProfileVP9Profile3) {
@@ -829,10 +1326,24 @@ static VAStatus nvQueryConfigAttributes(
     )
 {
     NVDriver *drv = (NVDriver*) ctx->pDriverData;
-    NVConfig *cfg = (NVConfig*) getObjectPtr(drv, config_id);
+    NVConfig *cfg = (NVConfig*) getObjectPtr(drv, OBJECT_TYPE_CONFIG, config_id);
 
     if (cfg == NULL) {
         return VA_STATUS_ERROR_INVALID_CONFIG;
+    }
+
+    if (cfg->entrypoint == VAEntrypointVideoProc) {
+        *profile = cfg->profile;
+        *entrypoint = cfg->entrypoint;
+        int i = 0;
+        attrib_list[i].value = VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_RGB32;
+        attrib_list[i].type = VAConfigAttribRTFormat;
+        if (drv->supports16BitSurface) {
+            attrib_list[i].value |= VA_RT_FORMAT_YUV420_10;
+        }
+        i++;
+        *num_attribs = i;
+        return VA_STATUS_SUCCESS;
     }
 
     *profile = cfg->profile;
@@ -879,6 +1390,430 @@ static VAStatus nvQueryConfigAttributes(
     return VA_STATUS_SUCCESS;
 }
 
+typedef struct {
+    bool valid;
+    uint32_t memoryType;
+    uint32_t pixelFormat;
+    uint32_t width;
+    uint32_t height;
+    uint32_t dataSize;
+    uint32_t numPlanes;
+    uint32_t pitches[4];
+    uint32_t offsets[4];
+    int fds[4];
+    uint32_t numFds;
+} ImportedSurface;
+
+static void initImportedSurface(ImportedSurface *imported) {
+    memset(imported, 0, sizeof(*imported));
+    for (int i = 0; i < 4; i++) {
+        imported->fds[i] = -1;
+    }
+}
+
+static void parseSurfaceImportAttributes(VASurfaceAttrib *attribList, unsigned int numAttribs, ImportedSurface *imported) {
+    initImportedSurface(imported);
+    void *externalDescriptor = NULL;
+
+    for (unsigned int i = 0; i < numAttribs; i++) {
+        switch (attribList[i].type) {
+        case VASurfaceAttribMemoryType:
+            imported->memoryType = (uint32_t) attribList[i].value.value.i;
+            break;
+        case VASurfaceAttribExternalBufferDescriptor:
+            externalDescriptor = attribList[i].value.value.p;
+            break;
+        case VASurfaceAttribPixelFormat:
+            imported->pixelFormat = (uint32_t) attribList[i].value.value.i;
+            break;
+        default:
+            break;
+        }
+    }
+
+    if (externalDescriptor == NULL) {
+        return;
+    }
+
+    if ((imported->memoryType & VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME) != 0) {
+        VASurfaceAttribExternalBuffers *ext = (VASurfaceAttribExternalBuffers*) externalDescriptor;
+        imported->pixelFormat = ext->pixel_format != 0 ? ext->pixel_format : imported->pixelFormat;
+        imported->width = ext->width;
+        imported->height = ext->height;
+        imported->dataSize = ext->data_size;
+        imported->numPlanes = ext->num_planes;
+        imported->numFds = ext->num_buffers;
+        if (imported->numPlanes > 4 || imported->numFds == 0 || imported->numFds > 4 || ext->buffers == NULL) {
+            imported->valid = false;
+            return;
+        }
+        for (uint32_t i = 0; i < imported->numPlanes; i++) {
+            imported->pitches[i] = ext->pitches[i];
+            imported->offsets[i] = ext->offsets[i];
+        }
+        for (uint32_t i = 0; i < imported->numFds; i++) {
+            imported->fds[i] = (int) ext->buffers[i];
+        }
+        imported->valid = true;
+    } else if ((imported->memoryType & VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2) != 0) {
+        VADRMPRIMESurfaceDescriptor *desc = (VADRMPRIMESurfaceDescriptor*) externalDescriptor;
+        imported->pixelFormat = desc->fourcc;
+        imported->width = desc->width;
+        imported->height = desc->height;
+        imported->numFds = desc->num_objects;
+        if (desc->num_layers == 0 || imported->numFds == 0 || imported->numFds > 4) {
+            imported->valid = false;
+            return;
+        }
+        for (uint32_t i = 0; i < imported->numFds; i++) {
+            imported->fds[i] = desc->objects[i].fd;
+            imported->dataSize += desc->objects[i].size;
+        }
+        // A planar surface may be described either as one layer holding every
+        // plane, or as several single-plane layers (e.g. NV12 as separate Y and
+        // UV layers). Flatten all layers into one plane list so chroma isn't
+        // dropped when the client uses the multi-layer form.
+        uint32_t planeIdx = 0;
+        for (uint32_t l = 0; l < desc->num_layers; l++) {
+            for (uint32_t p = 0; p < desc->layers[l].num_planes; p++) {
+                if (planeIdx >= 4) {
+                    imported->valid = false;
+                    return;
+                }
+                imported->pitches[planeIdx] = desc->layers[l].pitch[p];
+                imported->offsets[planeIdx] = desc->layers[l].offset[p];
+                planeIdx++;
+            }
+        }
+        imported->numPlanes = planeIdx;
+        imported->valid = planeIdx > 0;
+    }
+}
+
+static bool importExternalBackingToCuda(NVDriver *drv, BackingImage *img) {
+    if (img->fds[0] < 0 || img->totalSize == 0) {
+        return false;
+    }
+
+    int importFd = dup(img->fds[0]);
+    if (importFd < 0) {
+        return false;
+    }
+
+    CUDA_EXTERNAL_MEMORY_HANDLE_DESC extMemDesc = {
+        .type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD,
+        .handle.fd = importFd,
+        .flags = 0,
+        .size = img->totalSize
+    };
+    LOG_DEBUG("Importing external memory to CUDA: fd=%d size=%u", importFd, img->totalSize);
+    if (CHECK_CUDA_RESULT(drv->cu->cuImportExternalMemory(&img->extMem, &extMemDesc))) {
+        // libcuda takes ownership of importFd and closes it even when the import
+        // fails (observed with 615.71.09). Closing it again here races with other
+        // threads that may already have reused the descriptor number.
+        return false;
+    }
+    img->isSingleBuffer = true;
+
+    const NVFormatInfo *fmtInfo = &formatsInfo[img->format];
+    for (uint32_t i = 0; i < fmtInfo->numPlanes; i++) {
+        CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC mipmapArrayDesc = {
+            .arrayDesc = {
+                .Width = img->width >> fmtInfo->plane[i].ss.x,
+                .Height = img->height >> fmtInfo->plane[i].ss.y,
+                .Depth = 0,
+                .Format = fmtInfo->bppc == 1 ? CU_AD_FORMAT_UNSIGNED_INT8 : CU_AD_FORMAT_UNSIGNED_INT16,
+                .NumChannels = fmtInfo->plane[i].channelCount,
+                .Flags = 0
+            },
+            .numLevels = 1,
+            .offset = (unsigned long long) img->offsets[i]
+        };
+        if (CHECK_CUDA_RESULT(drv->cu->cuExternalMemoryGetMappedMipmappedArray(&img->cudaImages[i].mipmapArray, img->extMem, &mipmapArrayDesc)) ||
+            CHECK_CUDA_RESULT(drv->cu->cuMipmappedArrayGetLevel(&img->arrays[i], img->cudaImages[i].mipmapArray, 0))) {
+            goto fail;
+        }
+    }
+
+    return true;
+
+fail:
+    // Release the CUDA arrays/mipmaps created so far and the external memory
+    // object; the caller only frees the BackingImage struct and its fds.
+    for (uint32_t i = 0; i < fmtInfo->numPlanes; i++) {
+        if (img->arrays[i] != NULL) {
+            CHECK_CUDA_RESULT(drv->cu->cuArrayDestroy(img->arrays[i]));
+            img->arrays[i] = NULL;
+        }
+        if (img->cudaImages[i].mipmapArray != NULL) {
+            CHECK_CUDA_RESULT(drv->cu->cuMipmappedArrayDestroy(img->cudaImages[i].mipmapArray));
+            img->cudaImages[i].mipmapArray = NULL;
+        }
+    }
+    if (img->extMem != NULL) {
+        CHECK_CUDA_RESULT(drv->cu->cuDestroyExternalMemory(img->extMem));
+        img->extMem = NULL;
+    }
+    return false;
+}
+
+static bool importExternalBufferToCuda(NVDriver *drv, BackingImage *img) {
+    if (img->fds[0] < 0 || img->totalSize == 0 || drv->cu->cuExternalMemoryGetMappedBuffer == NULL) {
+        return false;
+    }
+
+    int importFd = dup(img->fds[0]);
+    if (importFd < 0) {
+        return false;
+    }
+
+    CUDA_EXTERNAL_MEMORY_HANDLE_DESC extMemDesc = {
+        .type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD,
+        .handle.fd = importFd,
+        .flags = 0,
+        .size = img->totalSize
+    };
+    if (CHECK_CUDA_RESULT(drv->cu->cuImportExternalMemory(&img->extMem, &extMemDesc))) {
+        // libcuda takes ownership of importFd and closes it even when the import
+        // fails (observed with 615.71.09). Closing it again here races with other
+        // threads that may already have reused the descriptor number.
+        return false;
+    }
+
+    CUDA_EXTERNAL_MEMORY_BUFFER_DESC bufferDesc = {
+        .offset = 0,
+        .size = img->totalSize,
+        .flags = 0
+    };
+    if (CHECK_CUDA_RESULT(drv->cu->cuExternalMemoryGetMappedBuffer(&img->externalDevicePtr, img->extMem, &bufferDesc))) {
+        CHECK_CUDA_RESULT(drv->cu->cuDestroyExternalMemory(img->extMem));
+        img->extMem = NULL;
+        return false;
+    }
+
+    img->externalDeviceSize = img->totalSize;
+    img->isSingleBuffer = true;
+    char fourcc[5];
+    LOG_DEBUG("Imported external %s surface as CUDA mapped buffer", fourccString((uint32_t) img->fourcc, fourcc));
+    return true;
+}
+
+static bool mapExternalBacking(BackingImage *img) {
+    if (img->fds[0] < 0 || img->totalSize == 0) {
+        return false;
+    }
+
+    img->externalMapping = mmap(NULL, img->totalSize, PROT_READ | PROT_WRITE, MAP_SHARED, img->fds[0], 0);
+    if (img->externalMapping == MAP_FAILED) {
+        img->externalMapping = NULL;
+        return false;
+    }
+    img->externalMappingSize = img->totalSize;
+    return true;
+}
+
+static BackingImage *createImportedBackingImage(NVDriver *drv, const ImportedSurface *imported, uint32_t width, uint32_t height) {
+    NVFormat format = nvFormatFromSurfaceFourcc(imported->pixelFormat);
+    if (format == NV_FORMAT_NONE || imported->numPlanes == 0 || imported->fds[0] < 0) {
+        return NULL;
+    }
+
+    BackingImage *img = calloc(1, sizeof(BackingImage));
+    if (img == NULL) {
+        return NULL;
+    }
+    for (int i = 0; i < 4; i++) {
+        img->fds[i] = -1;
+    }
+
+    img->isExternalBuffer = true;
+    img->format = format;
+    img->width = width;
+    img->height = height;
+    img->fourcc = (int) imported->pixelFormat;
+    img->totalSize = imported->dataSize;
+    for (uint32_t i = 0; i < imported->numFds && i < 4; i++) {
+        img->fds[i] = dup(imported->fds[i]);
+        if (img->fds[i] < 0) {
+            goto fail;
+        }
+        cacheBackingImageFdStat(img, (int) i);
+    }
+    off_t realSize = lseek(img->fds[0], 0, SEEK_END);
+    if (realSize > 0) {
+        img->totalSize = (uint32_t) realSize;
+        lseek(img->fds[0], 0, SEEK_SET);
+    }
+    for (uint32_t i = 0; i < imported->numPlanes && i < 4; i++) {
+        img->strides[i] = (int) imported->pitches[i];
+        img->offsets[i] = (int) imported->offsets[i];
+        img->size[i] = imported->dataSize;
+    }
+
+    BackingImage *existing = retainBackingImageByFd(drv, imported->fds[0], format, width, height);
+    if (existing != NULL) {
+        nvBackingImageCopyColorMetadata(img, existing);
+        const NVFormatInfo *fmtInfo = &formatsInfo[format];
+        for (uint32_t i = 0; i < fmtInfo->numPlanes; i++) {
+            img->arrays[i] = existing->arrays[i];
+            img->strides[i] = existing->strides[i];
+            img->offsets[i] = existing->offsets[i];
+            img->size[i] = existing->size[i];
+            img->mods[i] = existing->mods[i];
+        }
+        img->totalSize = existing->totalSize != 0 ? existing->totalSize : existing->size[0];
+        img->borrowedCudaResources = true;
+        img->borrowedBackingImage = existing;
+        LOG_DEBUG("Imported surface reused backing image color metadata: imported=%p backing=%p color_standard=%s(%d) full_range=%d",
+            img, existing, nvColorStandardName(img->colorStandard), img->colorStandard, img->colorRangeFull);
+        return img;
+    }
+
+    if (isRgbFourcc(imported->pixelFormat) && importExternalBufferToCuda(drv, img)) {
+        return img;
+    }
+
+    if (mapExternalBacking(img)) {
+        return img;
+    }
+
+    if (isRgbFourcc(imported->pixelFormat)) {
+        char fourcc[5];
+        LOG("Unable to mmap imported RGB surface %s", fourccString(imported->pixelFormat, fourcc));
+        goto fail;
+    }
+
+    if (!importExternalBackingToCuda(drv, img)) {
+        char fourcc[5];
+        LOG("Unable to import external surface %s to CUDA", fourccString(imported->pixelFormat, fourcc));
+        goto fail;
+    }
+
+    return img;
+
+fail:
+    for (int i = 0; i < 4; i++) {
+        if (img->fds[i] >= 0) {
+            close(img->fds[i]);
+        }
+    }
+    if (img->externalMapping != NULL) {
+        munmap(img->externalMapping, img->externalMappingSize);
+    }
+    free(img);
+    return NULL;
+}
+
+static BackingImage *surfaceSyncBackingImage(NVSurface *surface) {
+    if (surface == NULL || surface->backingImage == NULL) {
+        return NULL;
+    }
+    if (surface->backingImage->borrowedBackingImage != NULL) {
+        return surface->backingImage->borrowedBackingImage;
+    }
+    return surface->backingImage;
+}
+
+static void setSurfaceBackingImageResolving(NVSurface *surface, bool resolving) {
+    BackingImage *img = surfaceSyncBackingImage(surface);
+    if (img == NULL || !img->syncInitialized) {
+        return;
+    }
+
+    pthread_mutex_lock(&img->mutex);
+    img->resolving = resolving;
+    if (!resolving) {
+        pthread_cond_broadcast(&img->cond);
+    }
+    pthread_mutex_unlock(&img->mutex);
+}
+
+static void setSurfaceResolving(NVSurface *surface, bool resolving) {
+    if (surface == NULL) {
+        return;
+    }
+
+    setSurfaceBackingImageResolving(surface, resolving);
+
+    pthread_mutex_lock(&surface->mutex);
+    surface->resolving = resolving ? 1 : 0;
+    if (!resolving) {
+        pthread_cond_broadcast(&surface->cond);
+    }
+    pthread_mutex_unlock(&surface->mutex);
+}
+
+void nvSetSurfaceResolving(NVSurface *surface, bool resolving) {
+    setSurfaceResolving(surface, resolving);
+}
+
+static void waitSurfaceResolved(NVSurface *surface) {
+    if (surface == NULL) {
+        return;
+    }
+
+    pthread_mutex_lock(&surface->mutex);
+    while (surface->resolving) {
+        pthread_cond_wait(&surface->cond, &surface->mutex);
+    }
+    pthread_mutex_unlock(&surface->mutex);
+
+    BackingImage *img = surfaceSyncBackingImage(surface);
+    if (img == NULL || !img->syncInitialized) {
+        return;
+    }
+
+    pthread_mutex_lock(&img->mutex);
+    while (img->resolving) {
+        pthread_cond_wait(&img->cond, &img->mutex);
+    }
+    pthread_mutex_unlock(&img->mutex);
+}
+
+static void detachBackingImageFromSurface(NVDriver *drv, NVSurface *surface) {
+    waitSurfaceResolved(surface);
+    drv->backend->detachBackingImageFromSurface(drv, surface);
+}
+
+// The activeVideoProcCalls counter keeps a VideoProc *context* alive across
+// vaDestroyContext(), but nothing kept its *surfaces* alive: nvRenderPicture()
+// resolves pipeline->surface to an NVSurface and copySurfaceBackingImage() then
+// dereferences it (src->backingImage, src->progressiveFrame, the colour metadata,
+// and a full CUDA copy) with no pin. A vaDestroySurfaces() racing that blit
+// freed the surface and detached the backing image the copy was reading.
+// Call with objectCreationMutex held, so lookup, the destroy check and the
+// reference acquisition are atomic with respect to vaDestroySurfaces().
+static bool surfaceAcquireVideoProcRead(NVSurface *surface) {
+    if (surface == NULL || surface->destroying) {
+        return false;
+    }
+    atomic_fetch_add(&surface->videoProcReads, 1);
+    return true;
+}
+
+static void surfaceReleaseVideoProcRead(NVSurface *surface) {
+    if (surface == NULL) {
+        return;
+    }
+    if (atomic_fetch_sub(&surface->videoProcReads, 1) == 1) {
+        pthread_mutex_lock(&surface->mutex);
+        pthread_cond_broadcast(&surface->cond);
+        pthread_mutex_unlock(&surface->mutex);
+    }
+}
+
+static void waitSurfaceUnusedByVideoProc(NVSurface *surface) {
+    if (surface == NULL) {
+        return;
+    }
+
+    pthread_mutex_lock(&surface->mutex);
+    while (atomic_load(&surface->videoProcReads) != 0) {
+        pthread_cond_wait(&surface->cond, &surface->mutex);
+    }
+    pthread_mutex_unlock(&surface->mutex);
+}
+
 static VAStatus nvCreateSurfaces2(
             VADriverContextP    ctx,
             unsigned int        format,
@@ -891,6 +1826,10 @@ static VAStatus nvCreateSurfaces2(
         )
 {
     NVDriver *drv = (NVDriver*) ctx->pDriverData;
+    ImportedSurface imported;
+    parseSurfaceImportAttributes(attrib_list, num_attribs, &imported);
+    const bool importSurface = imported.valid;
+    uint32_t surfaceFourcc = importSurface ? imported.pixelFormat : 0;
 
     cudaVideoSurfaceFormat nvFormat;
     cudaVideoChromaFormat chromaFormat;
@@ -928,10 +1867,29 @@ static VAStatus nvCreateSurfaces2(
         chromaFormat = cudaVideoChromaFormat_444;
         bitdepth = 12;
         break;
+    case VA_RT_FORMAT_RGB32:
+        nvFormat = cudaVideoSurfaceFormat_NV12;
+        chromaFormat = cudaVideoChromaFormat_444;
+        bitdepth = 8;
+        break;
     
     default:
         LOG("Unknown format: %X", format);
         return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+    }
+
+    // If there is subsampled chroma make the size a multple of it
+    switch(chromaFormat) {
+        case cudaVideoChromaFormat_422:
+            width = ROUND_UP(width, 2);
+            break;
+        case cudaVideoChromaFormat_420:
+            width = ROUND_UP(width, 2);
+            height = ROUND_UP(height, 2);
+            break;
+        default:
+            // no change needed
+            break;
     }
 
     CHECK_CUDA_RESULT_RETURN(cu->cuCtxPushCurrent(drv->cudaContext), VA_STATUS_ERROR_OPERATION_FAILED);
@@ -943,17 +1901,44 @@ static VAStatus nvCreateSurfaces2(
         suf->width = width;
         suf->height = height;
         suf->format = nvFormat;
+        suf->fourcc = surfaceFourcc != 0 ? (int) surfaceFourcc : (format == VA_RT_FORMAT_RGB32 ? VA_FOURCC_ARGB : 0);
         suf->pictureIdx = -1;
         suf->bitDepth = bitdepth;
-        suf->context = NULL;
+        suf->contextId = VA_INVALID_ID;
         suf->chromaFormat = chromaFormat;
         pthread_mutex_init(&suf->mutex, NULL);
         pthread_cond_init(&suf->cond, NULL);
 
-        LOG("Creating surface %dx%d, format %X (%p)", width, height, format, suf);
+        if (importSurface) {
+            BackingImage *img = createImportedBackingImage(drv, &imported, width, height);
+            if (img == NULL) {
+                // Roll back every surface object allocated in this call, including
+                // the current one, so a failed import doesn't leak them. The
+                // earlier surfaces (j < i) already have a BackingImage attached;
+                // detach it first so its fds/mmap/CUDA external memory are freed
+                // and any borrowCount taken on a cached image is released --
+                // deleteObject only frees the NVSurface struct itself.
+                for (uint32_t j = 0; j <= i; j++) {
+                    NVSurface *rollbackSurface = (NVSurface*) getObjectPtr(drv, OBJECT_TYPE_SURFACE, surfaces[j]);
+                    if (rollbackSurface != NULL && rollbackSurface->backingImage != NULL) {
+                        detachBackingImageFromSurface(drv, rollbackSurface);
+                    }
+                    deleteObject(drv, surfaces[j]);
+                }
+                CHECK_CUDA_RESULT_RETURN(cu->cuCtxPopCurrent(NULL), VA_STATUS_ERROR_OPERATION_FAILED);
+                return VA_STATUS_ERROR_ALLOCATION_FAILED;
+            }
+            suf->backingImage = img;
+            img->surface = suf;
+            nvSurfaceCopyColorMetadataFromBackingImage(suf, img);
+            char fourcc[5];
+            LOG_DEBUG("Importing surface %ux%u, format %X/%s (%p) color_standard=%s(%d) full_range=%d",
+                width, height, format, fourccString(surfaceFourcc, fourcc), suf,
+                nvColorStandardName(suf->colorStandard), suf->colorStandard, suf->colorRangeFull);
+        } else {
+            LOG_DEBUG("Creating surface %ux%u, format %X (%p)", width, height, format, suf);
+        }
     }
-
-    drv->surfaceCount += num_surfaces;
 
     CHECK_CUDA_RESULT_RETURN(cu->cuCtxPopCurrent(NULL), VA_STATUS_ERROR_OPERATION_FAILED);
 
@@ -982,16 +1967,55 @@ static VAStatus nvDestroySurfaces(
     NVDriver *drv = (NVDriver*) ctx->pDriverData;
 
     for (int i = 0; i < num_surfaces; i++) {
-        NVSurface *surface = (NVSurface*) getObjectPtr(drv, surface_list[i]);
+        pthread_mutex_lock(&drv->objectCreationMutex);
+        NVSurface *surface = (NVSurface*) getObjectPtr(drv, OBJECT_TYPE_SURFACE, surface_list[i]);
+        if (surface == NULL || surface->destroying) {
+            pthread_mutex_unlock(&drv->objectCreationMutex);
+            return VA_STATUS_ERROR_INVALID_SURFACE;
+        }
 
-        LOG("Destroying surface %d (%p)", surface->pictureIdx, surface);
+        // Close the lookup-to-pin window before waiting. A VideoProc context
+        // can retain this pointer between BeginPicture and RenderPicture.
+        surface->destroying = true;
+        ARRAY_FOR_EACH(Object, o, &drv->objects)
+            if (o->type == OBJECT_TYPE_CONTEXT) {
+                NVContext *nvCtx = (NVContext*) o->obj;
+                if (nvCtx->codec != NULL && nvCtx->codec->surfaceDestroyed != NULL) {
+                    nvCtx->codec->surfaceDestroyed(nvCtx, surface_list[i], surface);
+                }
+                // nvEndPicture may wait on the most recently queued surface before
+                // resizing the decoder's display area; don't let it point at a
+                // surface that is going away.
+                if (nvCtx->lastQueuedSurface == surface) {
+                    nvCtx->lastQueuedSurface = NULL;
+                }
+                if (nvCtx->entrypoint == VAEntrypointVideoProc && nvCtx->renderTarget == surface) {
+                    // BeginPicture can leave a target resolving until RenderPicture.
+                    // Once the target is retired, no new render can clear it.
+                    if (nvCtx->activeVideoProcRenders == 0) {
+                        setSurfaceResolving(surface, false);
+                    }
+                    nvCtx->renderTarget = NULL;
+                }
+            }
+        END_FOR_EACH
+        pthread_mutex_unlock(&drv->objectCreationMutex);
 
-        drv->backend->detachBackingImageFromSurface(drv, surface);
+        LOG_DEBUG("Destroying surface %d (%p)", surface->pictureIdx, surface);
+
+        // A VideoProc blit may still be reading this surface; let it finish
+        // before the backing image is detached.
+        waitSurfaceUnusedByVideoProc(surface);
+
+        detachBackingImageFromSurface(drv, surface);
+
+        //the resolve is done, so the context can hand the picture index out again
+        pthread_mutex_lock(&drv->objectCreationMutex);
+        releasePictureIdxLocked(drv, surface);
+        pthread_mutex_unlock(&drv->objectCreationMutex);
 
         deleteObject(drv, surface_list[i]);
     }
-
-    drv->surfaceCount = MAX(drv->surfaceCount - num_surfaces, 0);
 
     return VA_STATUS_SUCCESS;
 }
@@ -1008,13 +2032,40 @@ static VAStatus nvCreateContext(
     )
 {
     NVDriver *drv = (NVDriver*) ctx->pDriverData;
-    NVConfig *cfg = (NVConfig*) getObjectPtr(drv, config_id);
+    NVConfig *cfg = (NVConfig*) getObjectPtr(drv, OBJECT_TYPE_CONFIG, config_id);
 
     if (cfg == NULL) {
         return VA_STATUS_ERROR_INVALID_CONFIG;
     }
 
-    LOG("creating context with %d render targets, %d surfaces, at %dx%d", num_render_targets, drv->surfaceCount, picture_width, picture_height);
+    if (cfg->entrypoint == VAEntrypointVideoProc) {
+        Object contextObj = allocateObject(drv, OBJECT_TYPE_CONTEXT, sizeof(NVContext));
+        LOG("Creating VideoProc context id: %d", contextObj->id);
+
+        NVContext *nvCtx = (NVContext*) contextObj->obj;
+        nvCtx->drv = drv;
+        nvCtx->decoder = NULL;
+        nvCtx->profile = cfg->profile;
+        nvCtx->entrypoint = cfg->entrypoint;
+        nvCtx->width = picture_width;
+        nvCtx->height = picture_height;
+        nvCtx->codec = NULL;
+
+        pthread_mutexattr_t attrib;
+        pthread_mutexattr_init(&attrib);
+        pthread_mutexattr_settype(&attrib, PTHREAD_MUTEX_RECURSIVE);
+        pthread_mutex_init(&nvCtx->surfaceCreationMutex, &attrib);
+        pthread_mutexattr_destroy(&attrib);
+
+        pthread_mutex_init(&nvCtx->resolveMutex, NULL);
+        pthread_cond_init(&nvCtx->resolveCondition, NULL);
+        pthread_cond_init(&nvCtx->videoProcCondition, NULL);
+
+        *context = contextObj->id;
+        return VA_STATUS_SUCCESS;
+    }
+
+    LOG("Creating context with %d render targets, at %dx%d", num_render_targets, picture_width, picture_height);
 
     //find the codec they've selected
     const NVCodec *selectedCodec = NULL;
@@ -1033,31 +2084,47 @@ static VAStatus nvCreateContext(
 
     if (num_render_targets) {
         // Update the decoder configuration to match the passed in surfaces.
-        NVSurface *surface = (NVSurface *) getObjectPtr(drv, render_targets[0]);
+        NVSurface *surface = (NVSurface *) getObjectPtr(drv, OBJECT_TYPE_SURFACE, render_targets[0]);
+        if (!surface) {
+            return VA_STATUS_ERROR_INVALID_PARAMETER;
+        }
         cfg->surfaceFormat = surface->format;
         cfg->chromaFormat = surface->chromaFormat;
         cfg->bitDepth = surface->bitDepth;
     }
 
-    if (drv->surfaceCount <= 1 && num_render_targets == 0) {
-        LOG("0/1 surfaces have been passed to vaCreateContext, this might cause errors. Setting surface count to 32");
-        num_render_targets = 32;
-    }
+     // Setting to maximun value if num_render_targets == 0 to prevent picture index overflow as additional surfaces can be created after calling nvCreateContext
+    int surfaceCount = num_render_targets > 0 ? num_render_targets : 32;
 
-    int surfaceCount = drv->surfaceCount > 1 ? drv->surfaceCount : num_render_targets;
     if (surfaceCount > 32) {
         LOG("Application requested %d surface(s), limiting to 32. This may cause issues.", surfaceCount);
         surfaceCount = 32;
     }
 
+    int display_area_width = picture_width;
+    int display_area_height = picture_height;
+
+    // If we're increasing the surface size for the chroma subsampling,
+    // increase the displayArea to match
+    switch(cfg->chromaFormat) {
+        case cudaVideoChromaFormat_422:
+            display_area_width = ROUND_UP(display_area_width, 2);
+            break;
+        case cudaVideoChromaFormat_420:
+            display_area_width = ROUND_UP(display_area_width, 2);
+            display_area_height = ROUND_UP(display_area_height, 2);
+            break;
+        default:
+            // no change needed
+            break;
+    }
+
     CUVIDDECODECREATEINFO vdci = {
-        .ulWidth             = vdci.ulMaxWidth  = vdci.ulTargetWidth  = picture_width,
-        .ulHeight            = vdci.ulMaxHeight = vdci.ulTargetHeight = picture_height,
         .CodecType           = cfg->cudaCodec,
         .ulCreationFlags     = cudaVideoCreate_PreferCUVID,
         .ulIntraDecodeOnly   = 0, //TODO (flag & VA_PROGRESSIVE) != 0
-        .display_area.right  = picture_width,
-        .display_area.bottom = picture_height,
+        .display_area.right  = display_area_width,
+        .display_area.bottom = display_area_height,
         .ChromaFormat        = cfg->chromaFormat,
         .OutputFormat        = cfg->surfaceFormat,
         .bitDepthMinus8      = cfg->bitDepth - 8,
@@ -1068,18 +2135,22 @@ static VAStatus nvCreateContext(
         .ulNumOutputSurfaces = 1,
         //just allocate as many surfaces as have been created since we can never have as much information as the decode to guess correctly
         .ulNumDecodeSurfaces = surfaceCount,
+        //.vidLock             = drv->vidLock
     };
+    vdci.ulWidth = vdci.ulMaxWidth = vdci.ulTargetWidth = picture_width;
+    vdci.ulHeight = vdci.ulMaxHeight = vdci.ulTargetHeight = picture_height;
 
-    //reset this to 0 as there are some cases where the context will be destroyed but not terminated, meaning if it's initialised again
-    //we'll have even more surfaces
-    drv->surfaceCount = 0;
-
-    CHECK_CUDA_RESULT_RETURN(cv->cuvidCtxLockCreate(&vdci.vidLock, drv->cudaContext), VA_STATUS_ERROR_OPERATION_FAILED);
+    CHECK_CUDA_RESULT_RETURN(cu->cuCtxPushCurrent(drv->cudaContext), VA_STATUS_ERROR_OPERATION_FAILED);
 
     CUvideodecoder decoder;
     CHECK_CUDA_RESULT_RETURN(cv->cuvidCreateDecoder(&decoder, &vdci), VA_STATUS_ERROR_ALLOCATION_FAILED);
+    nvStatsIncrement(drv, NV_STAT_DECODER_CREATES);
+
+    CHECK_CUDA_RESULT_RETURN(cu->cuCtxPopCurrent(NULL), VA_STATUS_ERROR_OPERATION_FAILED);
 
     Object contextObj = allocateObject(drv, OBJECT_TYPE_CONTEXT, sizeof(NVContext));
+    LOG("Creating decoder: %p for context id: %d", decoder, contextObj->id);
+
     NVContext *nvCtx = (NVContext*) contextObj->obj;
     nvCtx->drv = drv;
     nvCtx->decoder = decoder;
@@ -1088,20 +2159,29 @@ static VAStatus nvCreateContext(
     nvCtx->width = picture_width;
     nvCtx->height = picture_height;
     nvCtx->codec = selectedCodec;
-
+    nvCtx->cudaCodec = cfg->cudaCodec;
+    nvCtx->decoderSurfaceFormat = cfg->surfaceFormat;
+    nvCtx->decoderChromaFormat = cfg->chromaFormat;
+    nvCtx->decoderBitDepth = cfg->bitDepth;
+    nvCtx->surfaceCount = surfaceCount;
+    nvCtx->firstKeyframeValid = false;
+    
     pthread_mutexattr_t attrib;
     pthread_mutexattr_init(&attrib);
     pthread_mutexattr_settype(&attrib, PTHREAD_MUTEX_RECURSIVE);
     pthread_mutex_init(&nvCtx->surfaceCreationMutex, &attrib);
+    pthread_mutexattr_destroy(&attrib);
 
     pthread_mutex_init(&nvCtx->resolveMutex, NULL);
     pthread_cond_init(&nvCtx->resolveCondition, NULL);
+    pthread_cond_init(&nvCtx->videoProcCondition, NULL);
     int err = pthread_create(&nvCtx->resolveThread, NULL, &resolveSurfaces, nvCtx);
     if (err != 0) {
         LOG("Unable to create resolve thread: %d", err);
         deleteObject(drv, contextObj->id);
         return VA_STATUS_ERROR_OPERATION_FAILED;
     }
+    nvCtx->resolveThreadStarted = true;
 
     *context = contextObj->id;
 
@@ -1115,21 +2195,132 @@ static VAStatus nvDestroyContext(
     NVDriver *drv = (NVDriver*) ctx->pDriverData;
     LOG("Destroying context: %d", context);
 
-    NVContext *nvCtx = (NVContext*) getObjectPtr(drv, context);
+    // The lock is held across the whole teardown, for both entrypoints. A
+    // decode context used to drop it before destroyContext(), which left a
+    // window in which a concurrent nvBeginPicture()/nvRenderPicture() could
+    // look the context up and start using it while destroyContext() was freeing
+    // codecData, bitstreamBuffer and sliceOffsets underneath it. The resolve
+    // thread takes resolveMutex but never objectCreationMutex, so joining it
+    // with the lock held cannot deadlock.
+    pthread_mutex_lock(&drv->objectCreationMutex);
+    NVContext *nvCtx = (NVContext*) getObjectPtr(drv, OBJECT_TYPE_CONTEXT, context);
 
     if (nvCtx == NULL) {
+        pthread_mutex_unlock(&drv->objectCreationMutex);
         return VA_STATUS_ERROR_INVALID_CONTEXT;
     }
 
-    VAStatus ret = VA_STATUS_SUCCESS;
+    if (nvCtx->entrypoint != VAEntrypointVideoProc) {
+        finishDecodeCalls(drv, nvCtx);
+        if (!destroyContext(nvCtx)) {
+            pthread_mutex_unlock(&drv->objectCreationMutex);
+            return VA_STATUS_ERROR_OPERATION_FAILED;
+        }
+        // The resolver has joined, so nothing can be mid-resolve on these
+        // surfaces any more; release anyone still waiting on them.
+        finishContextSurfacesLocked(drv, context);
+        deleteObject(drv, context);
+        pthread_mutex_unlock(&drv->objectCreationMutex);
+        if (drv->backend->pruneDetachedBackingImages != NULL) {
+            drv->backend->pruneDetachedBackingImages(drv);
+        }
+        return VA_STATUS_SUCCESS;
+    }
 
-    if (!destroyContext(drv, nvCtx)) {
-        ret = VA_STATUS_ERROR_OPERATION_FAILED;
+    if (nvCtx->videoProcDestroying) {
+        pthread_mutex_unlock(&drv->objectCreationMutex);
+        return VA_STATUS_ERROR_INVALID_CONTEXT;
+    }
+    finishVideoProcCalls(drv, nvCtx, context);
+    if (!destroyContext(nvCtx)) {
+        pthread_mutex_unlock(&drv->objectCreationMutex);
+        return VA_STATUS_ERROR_OPERATION_FAILED;
     }
 
     deleteObject(drv, context);
+    pthread_mutex_unlock(&drv->objectCreationMutex);
+    if (drv->backend->pruneDetachedBackingImages != NULL) {
+        drv->backend->pruneDetachedBackingImages(drv);
+    }
 
-    return ret;
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus recreateDecoderForSurface(NVContext *nvCtx, NVSurface *surface) {
+    if (nvCtx->decoderSurfaceFormat == surface->format &&
+        nvCtx->decoderChromaFormat == surface->chromaFormat &&
+        nvCtx->decoderBitDepth == surface->bitDepth) {
+        return VA_STATUS_SUCCESS;
+    }
+
+    if (nvCtx->pictureIdxAssigned) {
+        LOG("Decoder/surface format mismatch after decode start: decoder format=%d chroma=%d bitDepth=%d, surface format=%d chroma=%d bitDepth=%d",
+            nvCtx->decoderSurfaceFormat, nvCtx->decoderChromaFormat, nvCtx->decoderBitDepth,
+            surface->format, surface->chromaFormat, surface->bitDepth);
+        return VA_STATUS_ERROR_OPERATION_FAILED;
+    }
+
+    int display_area_width = nvCtx->width;
+    int display_area_height = nvCtx->height;
+
+    switch(surface->chromaFormat) {
+        case cudaVideoChromaFormat_422:
+            display_area_width = ROUND_UP(display_area_width, 2);
+            break;
+        case cudaVideoChromaFormat_420:
+            display_area_width = ROUND_UP(display_area_width, 2);
+            display_area_height = ROUND_UP(display_area_height, 2);
+            break;
+        default:
+            break;
+    }
+
+    // Assign the width/height family explicitly rather than with a
+    // self-referential designated initializer (.ulWidth = vdci.ulMaxWidth =
+    // ...): reading a sibling member of the same aggregate while it is still
+    // being initialized is undefined behaviour, and it only happens to work on
+    // GCC/Clang.
+    CUVIDDECODECREATEINFO vdci = {
+        .CodecType           = nvCtx->cudaCodec,
+        .ulCreationFlags     = cudaVideoCreate_PreferCUVID,
+        .ulIntraDecodeOnly   = 0,
+        .display_area.right  = display_area_width,
+        .display_area.bottom = display_area_height,
+        .ChromaFormat        = surface->chromaFormat,
+        .OutputFormat        = surface->format,
+        .bitDepthMinus8      = surface->bitDepth - 8,
+        .DeinterlaceMode     = cudaVideoDeinterlaceMode_Weave,
+        .ulNumOutputSurfaces = 1,
+        .ulNumDecodeSurfaces = nvCtx->surfaceCount,
+    };
+    vdci.ulWidth = vdci.ulMaxWidth = vdci.ulTargetWidth = nvCtx->width;
+    vdci.ulHeight = vdci.ulMaxHeight = vdci.ulTargetHeight = nvCtx->height;
+
+    NVDriver *drv = nvCtx->drv;
+    CHECK_CUDA_RESULT_RETURN(cu->cuCtxPushCurrent(drv->cudaContext), VA_STATUS_ERROR_OPERATION_FAILED);
+    if (nvCtx->decoder != NULL) {
+        CHECK_CUDA_RESULT(cv->cuvidDestroyDecoder(nvCtx->decoder));
+        nvCtx->decoder = NULL;
+    }
+
+    CUvideodecoder decoder;
+    CUresult result = cv->cuvidCreateDecoder(&decoder, &vdci);
+    CHECK_CUDA_RESULT_RETURN(cu->cuCtxPopCurrent(NULL), VA_STATUS_ERROR_OPERATION_FAILED);
+    if (result != CUDA_SUCCESS) {
+        LOG("cuvidCreateDecoder failed while matching first surface: %d", result);
+        return VA_STATUS_ERROR_ALLOCATION_FAILED;
+    }
+
+    nvCtx->decoder = decoder;
+    nvCtx->decoderSurfaceFormat = surface->format;
+    nvCtx->decoderChromaFormat = surface->chromaFormat;
+    nvCtx->decoderBitDepth = surface->bitDepth;
+    //a new decoder starts out with the context-sized display area
+    nvCtx->appliedDisplayWidth = 0;
+    nvCtx->appliedDisplayHeight = 0;
+    nvCtx->decoderHasDecoded = false;
+    nvStatsIncrement(drv, NV_STAT_DECODER_CREATES);
+    return VA_STATUS_SUCCESS;
 }
 
 static VAStatus nvCreateBuffer(
@@ -1145,19 +2336,9 @@ static VAStatus nvCreateBuffer(
     //LOG("got buffer %p, type %x, size %u, elements %u", data, type, size, num_elements);
     NVDriver *drv = (NVDriver*) ctx->pDriverData;
 
-    NVContext *nvCtx = (NVContext*) getObjectPtr(drv, context);
+    NVContext *nvCtx = (NVContext*) getObjectPtr(drv, OBJECT_TYPE_CONTEXT, context);
     if (nvCtx == NULL) {
         return VA_STATUS_ERROR_INVALID_CONTEXT;
-    }
-
-    //HACK: This is an awful hack to support VP8 videos when running within FFMPEG.
-    //VA-API doesn't pass enough information for NVDEC to work with, but the information is there
-    //just before the start of the buffer that was passed to us.
-    int offset = 0;
-    if (nvCtx->profile == VAProfileVP8Version0_3 && type == VASliceDataBufferType) {
-        offset = (int) (((uintptr_t) data) & 0xf);
-        data = ((char *) data) - offset;
-        size += offset;
     }
 
     //TODO should pool these as most of the time these should be the same size
@@ -1168,11 +2349,15 @@ static VAStatus nvCreateBuffer(
     buf->bufferType = type;
     buf->elements = num_elements;
     buf->size = num_elements * size;
+    // NB: the buffer always starts at the client's data. This used to walk
+    // backwards from the client's pointer to recover the VP8 frame header that
+    // lives in front of the slice data, which read unrelated memory and made
+    // NVDEC decode every VP8 frame to a single constant image.
     buf->ptr = memalign(16, buf->size);
-    buf->offset = offset;
+    buf->offset = 0;
 
     if (buf->ptr == NULL) {
-        LOG("Unable to allocate buffer of %d bytes", buf->size);
+        LOG("Unable to allocate buffer of %zu bytes", buf->size);
         return VA_STATUS_ERROR_ALLOCATION_FAILED;
     }
 
@@ -1200,7 +2385,7 @@ static VAStatus nvMapBuffer(
     )
 {
     NVDriver *drv = (NVDriver*) ctx->pDriverData;
-    NVBuffer *buf = getObjectPtr(drv, buf_id);
+    NVBuffer *buf = getObjectPtr(drv, OBJECT_TYPE_BUFFER, buf_id);
 
     if (buf == NULL) {
         return VA_STATUS_ERROR_INVALID_BUFFER;
@@ -1225,7 +2410,7 @@ static VAStatus nvDestroyBuffer(
     )
 {
     NVDriver *drv = (NVDriver*) ctx->pDriverData;
-    NVBuffer *buf = getObjectPtr(drv, buffer_id);
+    NVBuffer *buf = getObjectPtr(drv, OBJECT_TYPE_BUFFER, buffer_id);
 
     if (buf == NULL) {
         return VA_STATUS_ERROR_INVALID_BUFFER;
@@ -1240,6 +2425,806 @@ static VAStatus nvDestroyBuffer(
     return VA_STATUS_SUCCESS;
 }
 
+static uint8_t clampU8(int value) {
+    if (value < 0) {
+        return 0;
+    }
+    if (value > 255) {
+        return 255;
+    }
+    return (uint8_t) value;
+}
+
+typedef struct {
+    int vToR;
+    int uToG;
+    int vToG;
+    int uToB;
+} ColorMatrix;
+
+typedef struct {
+    int sampleShift;
+    int yScale;
+    int yOffset;
+    int uvOffset;
+    int rounding;
+    int valueShift;
+} VideoProcSampleInfo;
+
+static const ColorMatrix kLimitedRangeColorMatrices[] = {
+    { 409, 100, 208, 516 },
+    { 459,  55, 136, 541 },
+    { 430,  48, 167, 548 },
+};
+
+static const ColorMatrix kFullRangeColorMatrices[] = {
+    { 359,  88, 183, 454 },
+    { 403,  48, 120, 475 },
+    { 377,  42, 146, 482 },
+};
+
+static const char *colorMatrixName(const ColorMatrix *matrix) {
+    if (matrix == &kLimitedRangeColorMatrices[0] || matrix == &kFullRangeColorMatrices[0]) {
+        return "BT.601";
+    }
+    if (matrix == &kLimitedRangeColorMatrices[1] || matrix == &kFullRangeColorMatrices[1]) {
+        return "BT.709";
+    }
+    if (matrix == &kLimitedRangeColorMatrices[2] || matrix == &kFullRangeColorMatrices[2]) {
+        return "BT.2020";
+    }
+    return "unknown";
+}
+
+static const char *sourceRangeName(uint8_t range) {
+    switch (range) {
+    case VA_SOURCE_RANGE_FULL:
+        return "full";
+    case VA_SOURCE_RANGE_REDUCED:
+        return "limited";
+    case VA_SOURCE_RANGE_UNKNOWN:
+    default:
+        return "unknown";
+    }
+}
+
+static const char *effectiveRangeName(bool fullRange) {
+    return fullRange ? "full" : "limited";
+}
+
+VAProcColorStandardType nvColorStandardFromMatrixCoefficients(uint8_t matrixCoefficients) {
+    switch (matrixCoefficients) {
+    case 1:
+        return VAProcColorStandardBT709;
+    case 4:
+        return VAProcColorStandardBT470M;
+    case 5:
+        return VAProcColorStandardBT470BG;
+    case 6:
+        return VAProcColorStandardSMPTE170M;
+    case 7:
+        return VAProcColorStandardSMPTE240M;
+    case 9:
+        return VAProcColorStandardBT2020;
+    default:
+        return VAProcColorStandardNone;
+    }
+}
+
+void nvSurfaceResetColorMetadata(NVSurface *surface) {
+    if (surface == NULL) {
+        return;
+    }
+
+    surface->colorStandard = VAProcColorStandardNone;
+    surface->colorRangeFull = false;
+}
+
+void nvSurfaceSetColorMetadata(NVSurface *surface, VAProcColorStandardType colorStandard, bool colorRangeFull) {
+    if (surface == NULL) {
+        return;
+    }
+
+    surface->colorStandard = colorStandard;
+    surface->colorRangeFull = colorRangeFull;
+}
+
+void nvSurfaceCopyColorMetadata(NVSurface *dst, const NVSurface *src) {
+    if (dst == NULL || src == NULL) {
+        return;
+    }
+
+    dst->colorStandard = src->colorStandard;
+    dst->colorRangeFull = src->colorRangeFull;
+}
+
+static BackingImage *metadataBackingImage(BackingImage *img) {
+    if (img != NULL && img->borrowedBackingImage != NULL) {
+        return img->borrowedBackingImage;
+    }
+    return img;
+}
+
+static const BackingImage *constMetadataBackingImage(const BackingImage *img) {
+    if (img != NULL && img->borrowedBackingImage != NULL) {
+        return img->borrowedBackingImage;
+    }
+    return img;
+}
+
+void nvSurfaceCopyColorMetadataFromBackingImage(NVSurface *surface, const BackingImage *img) {
+    const BackingImage *metadataImg = constMetadataBackingImage(img);
+    if (surface == NULL || metadataImg == NULL) {
+        return;
+    }
+
+    surface->colorStandard = metadataImg->colorStandard;
+    surface->colorRangeFull = metadataImg->colorRangeFull;
+}
+
+void nvBackingImageStoreSurfaceColorMetadata(BackingImage *img, const NVSurface *surface) {
+    BackingImage *metadataImg = metadataBackingImage(img);
+    if (metadataImg == NULL || surface == NULL) {
+        return;
+    }
+
+    metadataImg->colorStandard = surface->colorStandard;
+    metadataImg->colorRangeFull = surface->colorRangeFull;
+}
+
+void nvBackingImageCopyColorMetadata(BackingImage *dst, const BackingImage *src) {
+    const BackingImage *metadataSrc = constMetadataBackingImage(src);
+    if (dst == NULL || metadataSrc == NULL) {
+        return;
+    }
+
+    dst->colorStandard = metadataSrc->colorStandard;
+    dst->colorRangeFull = metadataSrc->colorRangeFull;
+}
+
+const char *nvColorStandardName(VAProcColorStandardType colorStandard) {
+    switch (colorStandard) {
+    case VAProcColorStandardNone:
+        return "None";
+    case VAProcColorStandardBT601:
+        return "BT.601";
+    case VAProcColorStandardBT709:
+        return "BT.709";
+    case VAProcColorStandardBT470M:
+        return "BT.470M";
+    case VAProcColorStandardBT470BG:
+        return "BT.470BG";
+    case VAProcColorStandardSMPTE170M:
+        return "SMPTE170M";
+    case VAProcColorStandardSMPTE240M:
+        return "SMPTE240M";
+    case VAProcColorStandardGenericFilm:
+        return "GenericFilm";
+    case VAProcColorStandardSRGB:
+        return "sRGB";
+    case VAProcColorStandardSTRGB:
+        return "stRGB";
+    case VAProcColorStandardXVYCC601:
+        return "xvYCC601";
+    case VAProcColorStandardXVYCC709:
+        return "xvYCC709";
+    case VAProcColorStandardBT2020:
+        return "BT.2020";
+    case VAProcColorStandardExplicit:
+        return "Explicit";
+    default:
+        return "unknown";
+    }
+}
+
+static const ColorMatrix *colorMatrixForStandard(VAProcColorStandardType colorStandard, uint32_t width, bool fullRange) {
+    const ColorMatrix *matrices = fullRange ? kFullRangeColorMatrices : kLimitedRangeColorMatrices;
+
+    switch (colorStandard) {
+    case VAProcColorStandardBT601:
+    case VAProcColorStandardSMPTE170M:
+    case VAProcColorStandardBT470M:
+    case VAProcColorStandardBT470BG:
+        return &matrices[0];
+    case VAProcColorStandardBT709:
+    case VAProcColorStandardSMPTE240M:
+        return &matrices[1];
+    case VAProcColorStandardBT2020:
+        return &matrices[2];
+    case VAProcColorStandardNone:
+    default:
+        return width >= 1280 ? &matrices[1] : &matrices[0];
+    }
+}
+
+static VAProcColorStandardType effectiveSurfaceColorStandard(const NVSurface *src, const VAProcPipelineParameterBuffer *pipeline) {
+    if (pipeline->surface_color_standard == VAProcColorStandardExplicit) {
+        return nvColorStandardFromMatrixCoefficients(pipeline->input_color_properties.matrix_coefficients);
+    }
+    if (pipeline->surface_color_standard != VAProcColorStandardNone) {
+        return pipeline->surface_color_standard;
+    }
+    if (src != NULL && src->colorStandard != VAProcColorStandardNone) {
+        return src->colorStandard;
+    }
+    return VAProcColorStandardNone;
+}
+
+static bool effectiveSurfaceColorRangeFull(const NVSurface *src, const VAProcPipelineParameterBuffer *pipeline) {
+    if (pipeline->input_color_properties.color_range == VA_SOURCE_RANGE_FULL) {
+        return true;
+    }
+    if (pipeline->input_color_properties.color_range == VA_SOURCE_RANGE_REDUCED) {
+        return false;
+    }
+    return src != NULL && src->colorRangeFull;
+}
+
+static VideoProcSampleInfo videoProcSampleInfoForFormat(NVFormat format, bool fullRange) {
+    const int yScale = fullRange ? 256 : 298;
+    switch (format) {
+    case NV_FORMAT_P010:
+        return (VideoProcSampleInfo) { 6, yScale, fullRange ? 0 : 64, 512, 512, 10 };
+    case NV_FORMAT_P012:
+        return (VideoProcSampleInfo) { 4, yScale, fullRange ? 0 : 256, 2048, 2048, 12 };
+    case NV_FORMAT_NV12:
+    default:
+        return (VideoProcSampleInfo) { 0, yScale, fullRange ? 0 : 16, 128, 128, 8 };
+    }
+}
+
+static bool loadVideoProcKernel(NVDriver *drv, bool is16Bit) {
+    if (is16Bit) {
+        static bool loggedP010KernelFailure = false;
+
+        if (drv->p010ToArgbKernel != NULL) {
+            return true;
+        }
+        if (drv->videoProcKernelP010Failed) {
+            return false;
+        }
+
+        if (CHECK_CUDA_RESULT(drv->cu->cuModuleLoadData(&drv->videoProcModuleP010, p010ToArgbPtx)) ||
+            CHECK_CUDA_RESULT(drv->cu->cuModuleGetFunction(&drv->p010ToArgbKernel, drv->videoProcModuleP010, "p010_to_argb"))) {
+            if (drv->videoProcModuleP010 != NULL) {
+                CHECK_CUDA_RESULT(drv->cu->cuModuleUnload(drv->videoProcModuleP010));
+                drv->videoProcModuleP010 = NULL;
+            }
+            drv->p010ToArgbKernel = NULL;
+            drv->videoProcKernelP010Failed = true;
+            if (!loggedP010KernelFailure) {
+                LOG("CUDA P010 VideoProc kernel unavailable, using CPU fallback");
+                loggedP010KernelFailure = true;
+            }
+            return false;
+        }
+
+        return true;
+    } else {
+        static bool loggedNV12KernelFailure = false;
+
+        if (drv->nv12ToArgbKernel != NULL) {
+            return true;
+        }
+        if (drv->videoProcKernelFailed) {
+            return false;
+        }
+
+        if (CHECK_CUDA_RESULT(drv->cu->cuModuleLoadData(&drv->videoProcModule, nv12ToArgbPtx)) ||
+            CHECK_CUDA_RESULT(drv->cu->cuModuleGetFunction(&drv->nv12ToArgbKernel, drv->videoProcModule, "nv12_to_argb"))) {
+            if (drv->videoProcModule != NULL) {
+                CHECK_CUDA_RESULT(drv->cu->cuModuleUnload(drv->videoProcModule));
+                drv->videoProcModule = NULL;
+            }
+            drv->nv12ToArgbKernel = NULL;
+            drv->videoProcKernelFailed = true;
+            if (!loggedNV12KernelFailure) {
+                LOG("CUDA NV12 VideoProc kernel unavailable, using CPU fallback");
+                loggedNV12KernelFailure = true;
+            }
+            return false;
+        }
+
+        return true;
+    }
+}
+
+static uint32_t rgbOrderForFourcc(uint32_t fourcc) {
+    switch (fourcc) {
+    case VA_FOURCC_RGBA:
+    case VA_FOURCC_RGBX:
+        return 1;
+    case VA_FOURCC_ARGB:
+    case VA_FOURCC_XRGB:
+        return 2;
+    case VA_FOURCC_ABGR:
+    case VA_FOURCC_XBGR:
+        return 3;
+    case VA_FOURCC_BGRA:
+    case VA_FOURCC_BGRX:
+    default:
+        return 0;
+    }
+}
+
+static size_t roundVideoProcBufferSize(size_t requiredSize) {
+    const size_t blockSize = 1024 * 1024;
+    if (requiredSize > SIZE_MAX - (blockSize - 1)) {
+        return requiredSize;
+    }
+    return (requiredSize + blockSize - 1) & ~(blockSize - 1);
+}
+
+static bool ensureVideoProcBuffer(NVDriver *drv, CUdeviceptr *buffer, size_t *bufferSize, size_t requiredSize) {
+    if (*bufferSize >= requiredSize && *buffer != 0) {
+        return true;
+    }
+    if (*buffer != 0 && CHECK_CUDA_RESULT(drv->cu->cuMemFree(*buffer))) {
+        *buffer = 0;
+        *bufferSize = 0;
+        return false;
+    }
+    *buffer = 0;
+    *bufferSize = 0;
+    const size_t allocSize = roundVideoProcBufferSize(requiredSize);
+    if (CHECK_CUDA_RESULT(drv->cu->cuMemAlloc(buffer, allocSize))) {
+        return false;
+    }
+    *bufferSize = allocSize;
+    return true;
+}
+
+static bool ensureCpuVideoProcBuffer(void **buffer, size_t *bufferSize, size_t requiredSize) {
+    if (*bufferSize >= requiredSize && *buffer != NULL) {
+        return true;
+    }
+
+    const size_t allocSize = roundVideoProcBufferSize(requiredSize);
+    void *newBuffer = realloc(*buffer, allocSize);
+    if (newBuffer == NULL) {
+        return false;
+    }
+
+    *buffer = newBuffer;
+    *bufferSize = allocSize;
+    return true;
+}
+
+static void writeRgbPixel(uint8_t *dst, uint32_t fourcc, uint8_t r, uint8_t g, uint8_t b) {
+    switch (fourcc) {
+    case VA_FOURCC_RGBA:
+    case VA_FOURCC_RGBX:
+        dst[0] = r;
+        dst[1] = g;
+        dst[2] = b;
+        dst[3] = 255;
+        break;
+    case VA_FOURCC_BGRA:
+    case VA_FOURCC_BGRX:
+        dst[0] = b;
+        dst[1] = g;
+        dst[2] = r;
+        dst[3] = 255;
+        break;
+    case VA_FOURCC_ARGB:
+    case VA_FOURCC_XRGB:
+        dst[0] = 255;
+        dst[1] = r;
+        dst[2] = g;
+        dst[3] = b;
+        break;
+    case VA_FOURCC_ABGR:
+    case VA_FOURCC_XBGR:
+        dst[0] = 255;
+        dst[1] = b;
+        dst[2] = g;
+        dst[3] = r;
+        break;
+    default:
+        dst[0] = b;
+        dst[1] = g;
+        dst[2] = r;
+        dst[3] = 255;
+        break;
+    }
+}
+
+static bool convertNV12ToARGBCuda(NVDriver *drv, BackingImage *srcImg, BackingImage *dstImg, uint32_t width, uint32_t height, bool is16Bit, const ColorMatrix *matrix, VideoProcSampleInfo sampleInfo) {
+    if (srcImg->arrays[0] == NULL || srcImg->arrays[1] == NULL) {
+        return false;
+    }
+
+    const size_t bpp = is16Bit ? 2 : 1;
+    const size_t ySize = (size_t) width * height * bpp;
+    const size_t uvHeight = (height + 1) / 2;
+    const size_t uvSize = (size_t) width * uvHeight * bpp;
+    const size_t argbSize = (size_t) width * height * 4;
+    CUdeviceptr dstDevice = dstImg->externalDevicePtr != 0 ? dstImg->externalDevicePtr + (CUdeviceptr) dstImg->offsets[0] : drv->videoProcArgbBuffer;
+    uint32_t dstPitch = dstImg->externalDevicePtr != 0 ? (uint32_t) dstImg->strides[0] : width * 4;
+
+    pthread_mutex_lock(&drv->exportMutex);
+    if (!loadVideoProcKernel(drv, is16Bit) ||
+        !ensureVideoProcBuffer(drv, &drv->videoProcYBuffer, &drv->videoProcYBufferSize, ySize) ||
+        !ensureVideoProcBuffer(drv, &drv->videoProcUVBuffer, &drv->videoProcUVBufferSize, uvSize)) {
+        goto fail;
+    }
+    if (dstImg->externalDevicePtr == 0 &&
+        !ensureVideoProcBuffer(drv, &drv->videoProcArgbBuffer, &drv->videoProcArgbBufferSize, argbSize)) {
+        goto fail;
+    }
+    if (dstImg->externalDevicePtr == 0) {
+        dstDevice = drv->videoProcArgbBuffer;
+    }
+
+    CUDA_MEMCPY2D yCpy = {
+        .srcMemoryType = CU_MEMORYTYPE_ARRAY,
+        .srcArray = srcImg->arrays[0],
+        .dstMemoryType = CU_MEMORYTYPE_DEVICE,
+        .dstDevice = drv->videoProcYBuffer,
+        .dstPitch = width * bpp,
+        .WidthInBytes = width * bpp,
+        .Height = height
+    };
+    CUDA_MEMCPY2D uvCpy = {
+        .srcMemoryType = CU_MEMORYTYPE_ARRAY,
+        .srcArray = srcImg->arrays[1],
+        .dstMemoryType = CU_MEMORYTYPE_DEVICE,
+        .dstDevice = drv->videoProcUVBuffer,
+        .dstPitch = width * bpp,
+        .WidthInBytes = width * bpp,
+        .Height = uvHeight
+    };
+    // Queue the two input copies async on stream 0; the kernel below runs on
+    // the same stream so it observes them in order, and the frame is fully
+    // synchronised before we signal completion (cuStreamSynchronize for an
+    // external dst, or the synchronous ARGB copy-back otherwise). This drops two
+    // host-side blocking waits per converted frame.
+    if (CHECK_CUDA_RESULT(drv->cu->cuMemcpy2DAsync(&yCpy, 0)) ||
+        CHECK_CUDA_RESULT(drv->cu->cuMemcpy2DAsync(&uvCpy, 0))) {
+        goto fail;
+    }
+
+    uint32_t yPitch = width * bpp;
+    uint32_t uvPitch = width * bpp;
+    uint32_t order = rgbOrderForFourcc((uint32_t) dstImg->fourcc);
+    uint32_t vToR = (uint32_t) matrix->vToR;
+    uint32_t uToG = (uint32_t) matrix->uToG;
+    uint32_t vToG = (uint32_t) matrix->vToG;
+    uint32_t uToB = (uint32_t) matrix->uToB;
+    uint32_t yScale = (uint32_t) sampleInfo.yScale;
+    uint32_t sampleShift = (uint32_t) sampleInfo.sampleShift;
+    uint32_t yOffset = (uint32_t) sampleInfo.yOffset;
+    uint32_t uvOffset = (uint32_t) sampleInfo.uvOffset;
+    uint32_t rounding = (uint32_t) sampleInfo.rounding;
+    uint32_t valueShift = (uint32_t) sampleInfo.valueShift;
+    void *nv12Args[] = {
+        &drv->videoProcYBuffer,
+        &drv->videoProcUVBuffer,
+        &dstDevice,
+        &width,
+        &height,
+        &yPitch,
+        &uvPitch,
+        &dstPitch,
+        &order,
+        &vToR,
+        &uToG,
+        &vToG,
+        &uToB,
+        &yScale,
+        &yOffset,
+        &uvOffset,
+        &rounding,
+        &valueShift
+    };
+    void *p010Args[] = {
+        &drv->videoProcYBuffer,
+        &drv->videoProcUVBuffer,
+        &dstDevice,
+        &width,
+        &height,
+        &yPitch,
+        &uvPitch,
+        &dstPitch,
+        &order,
+        &vToR,
+        &uToG,
+        &vToG,
+        &uToB,
+        &yScale,
+        &sampleShift,
+        &yOffset,
+        &uvOffset,
+        &rounding,
+        &valueShift
+    };
+    void **args = is16Bit ? p010Args : nv12Args;
+    CUfunction kernel = is16Bit ? drv->p010ToArgbKernel : drv->nv12ToArgbKernel;
+    if (CHECK_CUDA_RESULT(drv->cu->cuLaunchKernel(kernel,
+            (width + 15) / 16, (height + 15) / 16, 1,
+            16, 16, 1, 0, 0, args, NULL))) {
+        goto fail;
+    }
+
+    if (dstImg->externalDevicePtr == 0) {
+        CUDA_MEMCPY2D argbCpy = {
+            .srcMemoryType = CU_MEMORYTYPE_DEVICE,
+            .srcDevice = drv->videoProcArgbBuffer,
+            .srcPitch = width * 4,
+            .dstMemoryType = CU_MEMORYTYPE_ARRAY,
+            .dstArray = dstImg->arrays[0],
+            .WidthInBytes = width * 4,
+            .Height = height
+        };
+        if (CHECK_CUDA_RESULT(drv->cu->cuMemcpy2D(&argbCpy))) {
+            goto fail;
+        }
+    } else if (CHECK_CUDA_RESULT(drv->cu->cuStreamSynchronize(0))) {
+        goto fail;
+    }
+
+    pthread_mutex_unlock(&drv->exportMutex);
+    return true;
+
+fail:
+    pthread_mutex_unlock(&drv->exportMutex);
+    return false;
+}
+
+static bool convertNV12ToARGB(NVDriver *drv, BackingImage *srcImg, BackingImage *dstImg, uint32_t width, uint32_t height, const ColorMatrix *matrix, VideoProcSampleInfo sampleInfo) {
+    const bool is16Bit = srcImg->format == NV_FORMAT_P010 || srcImg->format == NV_FORMAT_P012;
+    const char *formatName = is16Bit ? "P010/P012" : "NV12";
+
+    if (dstImg->externalMapping == NULL || dstImg->externalDevicePtr != 0) {
+        if (convertNV12ToARGBCuda(drv, srcImg, dstImg, width, height, is16Bit, matrix, sampleInfo)) {
+            nvStatsIncrement(drv, NV_STAT_VIDEOPROC_CUDA);
+            static bool loggedCudaVideoProc[2] = { false, false };
+            const int logIndex = is16Bit ? 1 : 0;
+            if (!loggedCudaVideoProc[logIndex]) {
+                LOG("Using CUDA %s to RGB VideoProc conversion", formatName);
+                loggedCudaVideoProc[logIndex] = true;
+            }
+            return true;
+        }
+        nvStatsIncrement(drv, NV_STAT_VIDEOPROC_CUDA_FAILURES);
+        static bool loggedCudaFallback[2] = { false, false };
+        const int logIndex = is16Bit ? 1 : 0;
+        if (!loggedCudaFallback[logIndex]) {
+            LOG("CUDA %s to RGB conversion failed, falling back to CPU", formatName);
+            loggedCudaFallback[logIndex] = true;
+        }
+    }
+    nvStatsIncrement(drv, NV_STAT_VIDEOPROC_CPU_FALLBACK);
+
+    const size_t bpp = is16Bit ? 2 : 1;
+    const size_t ySize = (size_t) width * height * bpp;
+    const size_t uvSize = (size_t) width * ((height + 1) / 2) * bpp;
+    const size_t argbSize = (size_t) width * height * 4;
+
+    pthread_mutex_lock(&drv->exportMutex);
+
+    if (!ensureCpuVideoProcBuffer(&drv->cpuVideoProcYBuffer, &drv->cpuVideoProcYBufferSize, ySize) ||
+        !ensureCpuVideoProcBuffer(&drv->cpuVideoProcUVBuffer, &drv->cpuVideoProcUVBufferSize, uvSize)) {
+        goto fail;
+    }
+    if (dstImg->externalMapping == NULL &&
+        !ensureCpuVideoProcBuffer(&drv->cpuVideoProcArgbBuffer, &drv->cpuVideoProcArgbBufferSize, argbSize)) {
+        goto fail;
+    }
+
+    uint8_t *yPlane = drv->cpuVideoProcYBuffer;
+    uint8_t *uvPlane = drv->cpuVideoProcUVBuffer;
+    uint8_t *argb = dstImg->externalMapping == NULL ? drv->cpuVideoProcArgbBuffer : NULL;
+
+    if (srcImg->externalMapping != NULL) {
+        const uint8_t *srcY = (const uint8_t*) srcImg->externalMapping + srcImg->offsets[0];
+        const uint8_t *srcUV = (const uint8_t*) srcImg->externalMapping + srcImg->offsets[1];
+        for (uint32_t y = 0; y < height; y++) {
+            memcpy(yPlane + (size_t) y * width * bpp, srcY + (size_t) y * srcImg->strides[0], width * bpp);
+        }
+        for (uint32_t y = 0; y < (height + 1) / 2; y++) {
+            memcpy(uvPlane + (size_t) y * width * bpp, srcUV + (size_t) y * srcImg->strides[1], width * bpp);
+        }
+    } else {
+        CUDA_MEMCPY2D yCpy = {
+            .srcMemoryType = CU_MEMORYTYPE_ARRAY,
+            .srcArray = srcImg->arrays[0],
+            .dstMemoryType = CU_MEMORYTYPE_HOST,
+            .dstHost = yPlane,
+            .dstPitch = width * bpp,
+            .WidthInBytes = width * bpp,
+            .Height = height
+        };
+        CUDA_MEMCPY2D uvCpy = {
+            .srcMemoryType = CU_MEMORYTYPE_ARRAY,
+            .srcArray = srcImg->arrays[1],
+            .dstMemoryType = CU_MEMORYTYPE_HOST,
+            .dstHost = uvPlane,
+            .dstPitch = width * bpp,
+            .WidthInBytes = width * bpp,
+            .Height = (height + 1) / 2
+        };
+
+        if (CHECK_CUDA_RESULT(drv->cu->cuMemcpy2D(&yCpy)) ||
+            CHECK_CUDA_RESULT(drv->cu->cuMemcpy2D(&uvCpy))) {
+            goto fail;
+        }
+    }
+
+    for (uint32_t y = 0; y < height; y++) {
+        for (uint32_t x = 0; x < width; x++) {
+            int yy, u, v;
+            if (is16Bit) {
+                const uint16_t *yPlane16 = (const uint16_t*) yPlane;
+                const uint16_t *uvPlane16 = (const uint16_t*) uvPlane;
+                yy = yPlane16[(size_t) y * width + x] >> sampleInfo.sampleShift;
+                const size_t uvIndex = (size_t) (y / 2) * width + (x & ~1u);
+                u = uvPlane16[uvIndex] >> sampleInfo.sampleShift;
+                v = uvPlane16[uvIndex + 1] >> sampleInfo.sampleShift;
+            } else {
+                yy = yPlane[(size_t) y * width + x];
+                const size_t uvIndex = (size_t) (y / 2) * width + (x & ~1u);
+                u = uvPlane[uvIndex];
+                v = uvPlane[uvIndex + 1];
+            }
+            const int c = yy > sampleInfo.yOffset ? yy - sampleInfo.yOffset : 0;
+            const int d = u - sampleInfo.uvOffset;
+            const int e = v - sampleInfo.uvOffset;
+            const uint8_t r = clampU8((sampleInfo.yScale * c + matrix->vToR * e + sampleInfo.rounding) >> sampleInfo.valueShift);
+            const uint8_t g = clampU8((sampleInfo.yScale * c - matrix->uToG * d - matrix->vToG * e + sampleInfo.rounding) >> sampleInfo.valueShift);
+            const uint8_t b = clampU8((sampleInfo.yScale * c + matrix->uToB * d + sampleInfo.rounding) >> sampleInfo.valueShift);
+            if (dstImg->externalMapping != NULL) {
+                uint8_t *row = (uint8_t*) dstImg->externalMapping + dstImg->offsets[0] + (size_t) y * dstImg->strides[0];
+                writeRgbPixel(row + (size_t) x * 4, (uint32_t) dstImg->fourcc, r, g, b);
+            } else {
+                const size_t out = ((size_t) y * width + x) * 4;
+                argb[out + 0] = b;
+                argb[out + 1] = g;
+                argb[out + 2] = r;
+                argb[out + 3] = 255;
+            }
+        }
+    }
+
+    if (dstImg->externalMapping != NULL) {
+        pthread_mutex_unlock(&drv->exportMutex);
+        return true;
+    }
+
+    CUDA_MEMCPY2D argbCpy = {
+        .srcMemoryType = CU_MEMORYTYPE_HOST,
+        .srcHost = argb,
+        .srcPitch = width * 4,
+        .dstMemoryType = CU_MEMORYTYPE_ARRAY,
+        .dstArray = dstImg->arrays[0],
+        .WidthInBytes = width * 4,
+        .Height = height
+    };
+    bool failed = CHECK_CUDA_RESULT(drv->cu->cuMemcpy2D(&argbCpy));
+
+    pthread_mutex_unlock(&drv->exportMutex);
+    return !failed;
+
+fail:
+    pthread_mutex_unlock(&drv->exportMutex);
+    return false;
+}
+
+static bool copySurfaceBackingImage(NVDriver *drv, NVSurface *src, NVSurface *dst, const VAProcPipelineParameterBuffer *pipeline) {
+    if (src == NULL || dst == NULL || pipeline == NULL) {
+        // The destination (render target) was marked resolving in nvBeginPicture;
+        // clear it so a later vaSyncSurface doesn't block forever on a blit we
+        // never performed.
+        setSurfaceResolving(dst, false);
+        return false;
+    }
+
+    VARectangle srcRegion = { 0, 0, src->width, src->height };
+    VARectangle dstRegion = { 0, 0, dst->width, dst->height };
+    if (pipeline->surface_region != NULL) {
+        srcRegion = *pipeline->surface_region;
+    }
+    if (pipeline->output_region != NULL) {
+        dstRegion = *pipeline->output_region;
+    }
+
+    if (srcRegion.x != 0 || srcRegion.y != 0 || dstRegion.x != 0 || dstRegion.y != 0 ||
+        srcRegion.width != dstRegion.width || srcRegion.height != dstRegion.height) {
+        LOG("Unsupported VideoProc blit: src=%dx%d+%d+%d dst=%dx%d+%d+%d",
+            srcRegion.width, srcRegion.height, srcRegion.x, srcRegion.y,
+            dstRegion.width, dstRegion.height, dstRegion.x, dstRegion.y);
+        setSurfaceResolving(dst, false);
+        return false;
+    }
+
+    waitSurfaceResolved(src);
+
+    CHECK_CUDA_RESULT_RETURN(cu->cuCtxPushCurrent(drv->cudaContext), (setSurfaceResolving(dst, false), false));
+    bool realised = drv->backend->realiseSurface(drv, src) && drv->backend->realiseSurface(drv, dst);
+    if (!realised) {
+        CHECK_CUDA_RESULT(cu->cuCtxPopCurrent(NULL));
+        setSurfaceResolving(dst, false);
+        return false;
+    }
+
+    BackingImage *srcImg = src->backingImage;
+    BackingImage *dstImg = dst->backingImage;
+    nvSurfaceCopyColorMetadataFromBackingImage(src, srcImg);
+    if (srcImg != NULL && dstImg != NULL && (srcImg->format == NV_FORMAT_NV12 || srcImg->format == NV_FORMAT_P010 || srcImg->format == NV_FORMAT_P012) && dstImg->format == NV_FORMAT_ARGB) {
+        const VAProcColorStandardType colorStandard = effectiveSurfaceColorStandard(src, pipeline);
+        const bool fullRange = effectiveSurfaceColorRangeFull(src, pipeline);
+        const ColorMatrix *matrix = colorMatrixForStandard(colorStandard, srcRegion.width, fullRange);
+        const VideoProcSampleInfo sampleInfo = videoProcSampleInfoForFormat(srcImg->format, fullRange);
+        char srcFourcc[5];
+        char dstFourcc[5];
+        LOG_DEBUG("VideoProc color matrix: src=%s dst=%s size=%ux%u surface_color_standard=%s(%d) input_matrix_coefficients=%u input_range=%s(%u) decoded_color_standard=%s(%d) decoded_full_range=%d output_color_standard=%s(%d) effective_color_standard=%s(%d) effective_range=%s matrix=%s coeffs=%d,%d,%d,%d sample_shift=%d y_scale=%d y_offset=%d uv_offset=%d value_shift=%d",
+            fourccString(formatsInfo[srcImg->format].vaFormat.fourcc, srcFourcc),
+            fourccString(formatsInfo[dstImg->format].vaFormat.fourcc, dstFourcc),
+            srcRegion.width, srcRegion.height,
+            nvColorStandardName(pipeline->surface_color_standard), pipeline->surface_color_standard,
+            pipeline->input_color_properties.matrix_coefficients,
+            sourceRangeName(pipeline->input_color_properties.color_range), pipeline->input_color_properties.color_range,
+            nvColorStandardName(src->colorStandard), src->colorStandard, src->colorRangeFull,
+            nvColorStandardName(pipeline->output_color_standard), pipeline->output_color_standard,
+            nvColorStandardName(colorStandard), colorStandard,
+            effectiveRangeName(fullRange),
+            colorMatrixName(matrix), matrix->vToR, matrix->uToG, matrix->vToG, matrix->uToB,
+            sampleInfo.sampleShift, sampleInfo.yScale, sampleInfo.yOffset, sampleInfo.uvOffset, sampleInfo.valueShift);
+        bool ret = convertNV12ToARGB(drv, srcImg, dstImg, srcRegion.width, srcRegion.height, matrix, sampleInfo);
+        bool popFailed = CHECK_CUDA_RESULT(cu->cuCtxPopCurrent(NULL));
+        if (!ret || popFailed) {
+            setSurfaceResolving(dst, false);
+            return false;
+        }
+        goto done;
+    }
+
+    if (srcImg == NULL || dstImg == NULL || srcImg->format != dstImg->format) {
+        LOG("Unsupported VideoProc formats: %d -> %d",
+            srcImg != NULL ? srcImg->format : NV_FORMAT_NONE,
+            dstImg != NULL ? dstImg->format : NV_FORMAT_NONE);
+        CHECK_CUDA_RESULT(cu->cuCtxPopCurrent(NULL));
+        setSurfaceResolving(dst, false);
+        return false;
+    }
+
+    const NVFormatInfo *fmtInfo = &formatsInfo[srcImg->format];
+
+    for (uint32_t i = 0; i < fmtInfo->numPlanes; i++) {
+        const NVFormatPlane *p = &fmtInfo->plane[i];
+        CUDA_MEMCPY2D cpy = {
+            .srcMemoryType = CU_MEMORYTYPE_ARRAY,
+            .srcArray = srcImg->arrays[i],
+            .dstMemoryType = CU_MEMORYTYPE_ARRAY,
+            .dstArray = dstImg->arrays[i],
+            .WidthInBytes = ((uint32_t) srcRegion.width >> p->ss.x) * fmtInfo->bppc * p->channelCount,
+            .Height = (uint32_t) srcRegion.height >> p->ss.y
+        };
+
+        if (i == fmtInfo->numPlanes - 1) {
+            CHECK_CUDA_RESULT(drv->cu->cuMemcpy2D(&cpy));
+        } else {
+            CHECK_CUDA_RESULT(drv->cu->cuMemcpy2DAsync(&cpy, 0));
+        }
+    }
+    CHECK_CUDA_RESULT_RETURN(cu->cuCtxPopCurrent(NULL), (setSurfaceResolving(dst, false), false));
+
+done:
+    pthread_mutex_lock(&dst->mutex);
+    dst->progressiveFrame = src->progressiveFrame;
+    dst->topFieldFirst = src->topFieldFirst;
+    dst->secondField = src->secondField;
+    dst->decodeFailed = src->decodeFailed;
+    nvSurfaceCopyColorMetadata(dst, src);
+    pthread_mutex_unlock(&dst->mutex);
+
+    // Clears both the surface and its backing-image resolving flags and wakes
+    // any waiter (vaSyncSurface / a later blit that reuses this surface).
+    setSurfaceResolving(dst, false);
+
+    return true;
+}
+
 static VAStatus nvBeginPicture(
         VADriverContextP ctx,
         VAContextID context,
@@ -1247,38 +3232,105 @@ static VAStatus nvBeginPicture(
     )
 {
     NVDriver *drv = (NVDriver*) ctx->pDriverData;
-    NVContext *nvCtx = (NVContext*) getObjectPtr(drv, context);
-    NVSurface *surface = (NVSurface*) getObjectPtr(drv, render_target);
+    pthread_mutex_lock(&drv->objectCreationMutex);
+    NVContext *nvCtx = (NVContext*) getObjectPtr(drv, OBJECT_TYPE_CONTEXT, context);
+    NVSurface *surface = (NVSurface*) getObjectPtr(drv, OBJECT_TYPE_SURFACE, render_target);
+
+    if (nvCtx == NULL) {
+        pthread_mutex_unlock(&drv->objectCreationMutex);
+        return VA_STATUS_ERROR_INVALID_CONTEXT;
+    }
 
     if (surface == NULL) {
+        pthread_mutex_unlock(&drv->objectCreationMutex);
         return VA_STATUS_ERROR_INVALID_SURFACE;
     }
+    VAContextID previousContext = surface->contextId;
 
-    if (surface->context != NULL && surface->context != nvCtx) {
+    if (nvCtx->entrypoint == VAEntrypointVideoProc) {
+        bool destroying = nvCtx->videoProcDestroying;
+        if (destroying || !surfaceAcquireVideoProcRead(surface)) {
+            pthread_mutex_unlock(&drv->objectCreationMutex);
+            return destroying ? VA_STATUS_ERROR_INVALID_CONTEXT : VA_STATUS_ERROR_INVALID_SURFACE;
+        }
+        nvCtx->activeVideoProcCalls++;
+        pthread_mutex_unlock(&drv->objectCreationMutex);
+        waitSurfaceResolved(surface);
+        pthread_mutex_lock(&drv->objectCreationMutex);
+        if (nvCtx->videoProcDestroying || surface->destroying) {
+            bool destroying = nvCtx->videoProcDestroying;
+            pthread_mutex_unlock(&drv->objectCreationMutex);
+            surfaceReleaseVideoProcRead(surface);
+            endVideoProcCall(drv, nvCtx, false);
+            return destroying ? VA_STATUS_ERROR_INVALID_CONTEXT : VA_STATUS_ERROR_INVALID_SURFACE;
+        }
+        surface->contextId = context;
+        setSurfaceResolving(surface, true);
+        nvCtx->renderTarget = surface;
+        pthread_mutex_unlock(&drv->objectCreationMutex);
+        surfaceReleaseVideoProcRead(surface);
+        endVideoProcCall(drv, nvCtx, false);
+        return VA_STATUS_SUCCESS;
+    }
+    if (nvCtx->decodeDestroying || nvCtx->codec == NULL) {
+        pthread_mutex_unlock(&drv->objectCreationMutex);
+        return VA_STATUS_ERROR_INVALID_CONTEXT;
+    }
+    if (nvCtx->codec != NULL && nvCtx->codec->checkPicture != NULL) {
+        VAStatus status = nvCtx->codec->checkPicture(nvCtx, NV_PICTURE_BEGIN);
+        if (status != VA_STATUS_SUCCESS) {
+            pthread_mutex_unlock(&drv->objectCreationMutex);
+            return status;
+        }
+    }
+    nvCtx->activeDecodeCalls++;
+    pthread_mutex_unlock(&drv->objectCreationMutex);
+
+    if (previousContext != VA_INVALID_ID && previousContext != context) {
+        // The old resolver may still be using the surface even if it has not
+        // allocated a backing image yet. Wait before changing its picture index
+        // or assigning it to another decoder.
+        waitSurfaceResolved(surface);
         //this surface was last used on a different context, we need to free up the backing image (it might not be the correct size)
         if (surface->backingImage != NULL) {
-            drv->backend->detachBackingImageFromSurface(drv, surface);
+            detachBackingImageFromSurface(drv, surface);
         }
-        //...and reset the pictureIdx
-        surface->pictureIdx = -1;
+        //...and hand its picture index back to the context that assigned it
+        pthread_mutex_lock(&drv->objectCreationMutex);
+        releasePictureIdxLocked(drv, surface);
+        pthread_mutex_unlock(&drv->objectCreationMutex);
     }
 
-    //if this surface hasn't been used before, give it a new picture index
-    if (surface->pictureIdx == -1) {
-        surface->pictureIdx = nvCtx->currentPictureId++;
+    VAStatus decoderStatus = recreateDecoderForSurface(nvCtx, surface);
+    if (decoderStatus != VA_STATUS_SUCCESS) {
+        endDecodeCall(drv, nvCtx);
+        return decoderStatus;
     }
 
-    //I don't know if we actually need to lock here, nothing should be waiting
-    //until after this function returns...
-    pthread_mutex_lock(&surface->mutex);
-    surface->resolving = 1;
-    pthread_mutex_unlock(&surface->mutex);
+    pthread_mutex_lock(&drv->objectCreationMutex);
+    //if this surface doesn't hold a picture index, give it one
+    if (surface->pictureIdx == -1 && !acquirePictureIdxLocked(drv, nvCtx, surface)) {
+        pthread_mutex_unlock(&drv->objectCreationMutex);
+        LOG("All %d picture indices are held by surfaces that are still resolving", nvCtx->surfaceCount);
+        endDecodeCall(drv, nvCtx);
+        return VA_STATUS_ERROR_MAX_NUM_EXCEEDED;
+    }
+    touchPictureIdx(drv, surface);
+    surface->contextId = context;
+    pthread_mutex_unlock(&drv->objectCreationMutex);
+    setSurfaceResolving(surface, true);
 
     memset(&nvCtx->pPicParams, 0, sizeof(CUVIDPICPARAMS));
     nvCtx->renderTarget = surface;
+    nvCtx->displayTarget = surface;
     nvCtx->renderTarget->progressiveFrame = true; //assume we're producing progressive frame unless the codec says otherwise
+    nvSurfaceResetColorMetadata(nvCtx->renderTarget);
     nvCtx->pPicParams.CurrPicIdx = nvCtx->renderTarget->pictureIdx;
+    if (nvCtx->codec != NULL && nvCtx->codec->beginPicture != NULL) {
+        nvCtx->codec->beginPicture(nvCtx, render_target);
+    }
 
+    endDecodeCall(drv, nvCtx);
     return VA_STATUS_SUCCESS;
 }
 
@@ -1290,17 +3342,89 @@ static VAStatus nvRenderPicture(
     )
 {
     NVDriver *drv = (NVDriver*) ctx->pDriverData;
-    NVContext *nvCtx = (NVContext*) getObjectPtr(drv, context);
+    pthread_mutex_lock(&drv->objectCreationMutex);
+    NVContext *nvCtx = (NVContext*) getObjectPtr(drv, OBJECT_TYPE_CONTEXT, context);
 
     if (nvCtx == NULL) {
+        pthread_mutex_unlock(&drv->objectCreationMutex);
         return VA_STATUS_ERROR_INVALID_CONTEXT;
     }
 
+    if (nvCtx->entrypoint == VAEntrypointVideoProc) {
+        if (nvCtx->videoProcDestroying) {
+            pthread_mutex_unlock(&drv->objectCreationMutex);
+            return VA_STATUS_ERROR_INVALID_CONTEXT;
+        }
+        NVSurface *renderTarget = nvCtx->renderTarget;
+        if (!surfaceAcquireVideoProcRead(renderTarget)) {
+            pthread_mutex_unlock(&drv->objectCreationMutex);
+            return VA_STATUS_ERROR_INVALID_SURFACE;
+        }
+        nvCtx->activeVideoProcCalls++;
+        nvCtx->activeVideoProcRenders++;
+        pthread_mutex_unlock(&drv->objectCreationMutex);
+        VAStatus status = VA_STATUS_SUCCESS;
+        bool processed = false;
+        for (int i = 0; i < num_buffers; i++) {
+            NVBuffer *buf = (NVBuffer*) getObjectPtr(drv, OBJECT_TYPE_BUFFER, buffers[i]);
+            if (buf == NULL || buf->ptr == NULL || buf->bufferType != VAProcPipelineParameterBufferType) {
+                LOG("Invalid VideoProc buffer detected, skipping: %d", buffers[i]);
+                continue;
+            }
+
+            nvStatsIncrement(drv, NV_STAT_VIDEOPROC_REQUESTS);
+            processed = true;
+            VAProcPipelineParameterBuffer *pipeline = (VAProcPipelineParameterBuffer*) buf->ptr;
+            pthread_mutex_lock(&drv->objectCreationMutex);
+            NVSurface *src = (NVSurface*) getObjectPtr(drv, OBJECT_TYPE_SURFACE, pipeline->surface);
+            if (!surfaceAcquireVideoProcRead(src)) {
+                src = NULL;
+            }
+            pthread_mutex_unlock(&drv->objectCreationMutex);
+            // copySurfaceBackingImage always clears the render target's resolving
+            // flag, on both success and every failure path.
+            const bool copied = copySurfaceBackingImage(drv, src, renderTarget, pipeline);
+            surfaceReleaseVideoProcRead(src);
+            if (!copied) {
+                status = VA_STATUS_ERROR_OPERATION_FAILED;
+                break;
+            }
+        }
+
+        // If no pipeline buffer touched the render target, it was still marked
+        // resolving in nvBeginPicture; clear it so vaSyncSurface can't hang.
+        if (!processed) {
+            setSurfaceResolving(renderTarget, false);
+        }
+
+        surfaceReleaseVideoProcRead(renderTarget);
+        endVideoProcCall(drv, nvCtx, true);
+        return status;
+    }
+    if (nvCtx->decodeDestroying || nvCtx->codec == NULL) {
+        pthread_mutex_unlock(&drv->objectCreationMutex);
+        return VA_STATUS_ERROR_INVALID_CONTEXT;
+    }
+    if (nvCtx->codec != NULL && nvCtx->codec->checkPicture != NULL) {
+        VAStatus status = nvCtx->codec->checkPicture(nvCtx, NV_PICTURE_RENDER);
+        if (status != VA_STATUS_SUCCESS) {
+            pthread_mutex_unlock(&drv->objectCreationMutex);
+            return status;
+        }
+    }
+    nvCtx->activeDecodeCalls++;
+    pthread_mutex_unlock(&drv->objectCreationMutex);
+
     CUVIDPICPARAMS *picParams = &nvCtx->pPicParams;
 
+    if (nvCtx->codec != NULL && nvCtx->codec->renderPicture != NULL) {
+        VAStatus status = nvCtx->codec->renderPicture(nvCtx, buffers, num_buffers);
+        endDecodeCall(drv, nvCtx);
+        return status;
+    }
     for (int i = 0; i < num_buffers; i++) {
-        NVBuffer *buf = (NVBuffer*) getObject(drv, buffers[i])->obj;
-        if (buf == NULL || buf->ptr == NULL) {
+        NVBuffer *buf = (NVBuffer*) getObjectPtr(drv, OBJECT_TYPE_BUFFER, buffers[i]);
+        if (buf == NULL || buf->ptr == NULL || (unsigned int) buf->bufferType >= VABufferTypeMax) {
             LOG("Invalid buffer detected, skipping: %d", buffers[i]);
             continue;
         }
@@ -1312,7 +3436,64 @@ static VAStatus nvRenderPicture(
         }
     }
 
+    endDecodeCall(drv, nvCtx);
     return VA_STATUS_SUCCESS;
+}
+
+/* Whether the decoder's display area differs from the size of the frame that
+ * is about to be decoded. Only AV1 requests a size; other codecs leave it 0. */
+static bool nvDisplayAreaNeedsUpdate(const NVContext *nvCtx) {
+    if (nvCtx->requestedDisplayWidth == 0 || nvCtx->requestedDisplayHeight == 0) {
+        return false;
+    }
+    const uint32_t appliedWidth = nvCtx->appliedDisplayWidth != 0 ? nvCtx->appliedDisplayWidth : nvCtx->width;
+    const uint32_t appliedHeight = nvCtx->appliedDisplayHeight != 0 ? nvCtx->appliedDisplayHeight : nvCtx->height;
+    return nvCtx->requestedDisplayWidth != appliedWidth || nvCtx->requestedDisplayHeight != appliedHeight;
+}
+
+/* Point the decoder's display area at the size of the frame being decoded.
+ *
+ * An AV1 frame can be coded smaller than the sequence maximum that the context
+ * and its surfaces were created with (frame_size_override_flag). NVDEC does not
+ * crop such a frame, it stretches it to fill the display area. So crop the
+ * display area to the real frame size and place it unscaled in the top-left
+ * corner of the unchanged, surface-sized target; the backend copy then keeps
+ * working with the layout it already expects.
+ *
+ * Must be called with the CUDA context pushed. NVDEC refuses this before the
+ * decoder has decoded a picture, which is why nvEndPicture applies the first
+ * change right after the first decode. The applied size is only recorded on
+ * success, so a refused change is simply tried again on the next picture. */
+static void nvApplyRequestedDisplayArea(NVContext *nvCtx) {
+    uint32_t width = nvCtx->requestedDisplayWidth;
+    uint32_t height = nvCtx->requestedDisplayHeight;
+
+    //match the chroma alignment nvCreateContext applies to the display area
+    if (nvCtx->decoderChromaFormat == cudaVideoChromaFormat_420 ||
+        nvCtx->decoderChromaFormat == cudaVideoChromaFormat_422) {
+        width = (width + 1) & ~1u;
+    }
+    if (nvCtx->decoderChromaFormat == cudaVideoChromaFormat_420) {
+        height = (height + 1) & ~1u;
+    }
+
+    CUVIDRECONFIGUREDECODERINFO info = {
+        .ulWidth = nvCtx->width,
+        .ulHeight = nvCtx->height,
+        .ulTargetWidth = nvCtx->width,
+        .ulTargetHeight = nvCtx->height,
+        .ulNumDecodeSurfaces = nvCtx->surfaceCount,
+        .display_area = { .left = 0, .top = 0, .right = (short) width, .bottom = (short) height },
+        .target_rect = { .left = 0, .top = 0, .right = (short) width, .bottom = (short) height },
+    };
+    if (CHECK_CUDA_RESULT(cv->cuvidReconfigureDecoder(nvCtx->decoder, &info))) {
+        LOG("Unable to set decoder display area to %ux%u", width, height);
+        return;
+    }
+
+    LOG_DEBUG("Decoder display area set to %ux%u (surfaces %ux%u)", width, height, nvCtx->width, nvCtx->height);
+    nvCtx->appliedDisplayWidth = nvCtx->requestedDisplayWidth;
+    nvCtx->appliedDisplayHeight = nvCtx->requestedDisplayHeight;
 }
 
 static VAStatus nvEndPicture(
@@ -1321,45 +3502,144 @@ static VAStatus nvEndPicture(
     )
 {
     NVDriver *drv = (NVDriver*) ctx->pDriverData;
-    NVContext *nvCtx = (NVContext*) getObject(drv, context)->obj;
+    pthread_mutex_lock(&drv->objectCreationMutex);
+    NVContext *nvCtx = (NVContext*) getObjectPtr(drv, OBJECT_TYPE_CONTEXT, context);
 
-    if (nvCtx == NULL) {
+    if (nvCtx != NULL && nvCtx->entrypoint == VAEntrypointVideoProc) {
+        bool destroying = nvCtx->videoProcDestroying;
+        pthread_mutex_unlock(&drv->objectCreationMutex);
+        return destroying ? VA_STATUS_ERROR_INVALID_CONTEXT : VA_STATUS_SUCCESS;
+    }
+    if (nvCtx == NULL || nvCtx->decodeDestroying || nvCtx->decoder == NULL || nvCtx->codec == NULL) {
+        pthread_mutex_unlock(&drv->objectCreationMutex);
         return VA_STATUS_ERROR_INVALID_CONTEXT;
     }
+    if (nvCtx->codec != NULL && nvCtx->codec->checkPicture != NULL) {
+        VAStatus status = nvCtx->codec->checkPicture(nvCtx, NV_PICTURE_END);
+        if (status != VA_STATUS_SUCCESS) {
+            pthread_mutex_unlock(&drv->objectCreationMutex);
+            return status;
+        }
+    }
+    nvCtx->activeDecodeCalls++;
+    pthread_mutex_unlock(&drv->objectCreationMutex);
 
     CUVIDPICPARAMS *picParams = &nvCtx->pPicParams;
+
+    if (nvCtx->codec != NULL && nvCtx->codec->prepareDecode != NULL) {
+        VAStatus status = nvCtx->codec->prepareDecode(nvCtx);
+        if (status != VA_STATUS_SUCCESS) {
+            endDecodeCall(drv, nvCtx);
+            return status;
+        }
+    }
 
     picParams->pBitstreamData = nvCtx->bitstreamBuffer.buf;
     picParams->pSliceDataOffsets = nvCtx->sliceOffsets.buf;
     nvCtx->bitstreamBuffer.size = 0;
     nvCtx->sliceOffsets.size = 0;
 
+    if (CHECK_CUDA_RESULT(cu->cuCtxPushCurrent(drv->cudaContext))) {
+        if (nvCtx->codec != NULL && nvCtx->codec->abortPicture != NULL) nvCtx->codec->abortPicture(nvCtx);
+        endDecodeCall(drv, nvCtx);
+        return VA_STATUS_ERROR_OPERATION_FAILED;
+    }
+    if (nvCtx->decoderHasDecoded && nvDisplayAreaNeedsUpdate(nvCtx)) {
+        //frames already queued were decoded for the old size and are cropped
+        //when they are mapped, so let them finish before changing the display area
+        waitSurfaceResolved(nvCtx->lastQueuedSurface);
+        nvApplyRequestedDisplayArea(nvCtx);
+    }
     CUresult result = cv->cuvidDecodePicture(nvCtx->decoder, picParams);
-    if (result != CUDA_SUCCESS)
-    {
+    if (result == CUDA_SUCCESS) {
+        if (!nvCtx->decoderHasDecoded && nvDisplayAreaNeedsUpdate(nvCtx)) {
+            //the first reconfigure is only accepted once something has been decoded,
+            //and has to land before this picture reaches the resolve thread
+            nvApplyRequestedDisplayArea(nvCtx);
+        }
+        nvCtx->decoderHasDecoded = true;
+    }
+    if (CHECK_CUDA_RESULT(cu->cuCtxPopCurrent(NULL))) {
+        if (nvCtx->codec != NULL && nvCtx->codec->abortPicture != NULL) nvCtx->codec->abortPicture(nvCtx);
+        endDecodeCall(drv, nvCtx);
+        return VA_STATUS_ERROR_OPERATION_FAILED;
+    }
+    nvStatsIncrement(drv, NV_STAT_DECODE_PICTURES);
+
+    VAStatus status = VA_STATUS_SUCCESS;
+
+    if (result != CUDA_SUCCESS) {
         LOG("cuvidDecodePicture failed: %d", result);
-        return VA_STATUS_ERROR_DECODING_ERROR;
+        status = VA_STATUS_ERROR_DECODING_ERROR;
     }
     //LOG("Decoded frame successfully to idx: %d (%p)", picParams->CurrPicIdx, nvCtx->renderTarget);
 
-    NVSurface *surface = nvCtx->renderTarget;
-
-    surface->context = nvCtx;
+    // Codecs can defer publication until a complete output picture is available.
+    NVSurface *surface = nvCtx->displayTarget != NULL ? nvCtx->displayTarget : nvCtx->renderTarget;
     surface->topFieldFirst = !picParams->bottom_field_flag;
-    surface->secondField = picParams->second_field;
-
-    //TODO check we're not overflowing the queue
-    pthread_mutex_lock(&nvCtx->resolveMutex);
-    nvCtx->surfaceQueue[nvCtx->surfaceQueueWriteIdx++] = nvCtx->renderTarget;
-    if (nvCtx->surfaceQueueWriteIdx >= SURFACE_QUEUE_SIZE) {
-        nvCtx->surfaceQueueWriteIdx = 0;
+    if (nvCtx->codec != NULL && nvCtx->codec->finishDecode != NULL && !nvCtx->codec->finishDecode(nvCtx, status)) {
+        endDecodeCall(drv, nvCtx);
+        return status;
     }
+    if (surface != nvCtx->renderTarget) {
+        setSurfaceResolving(surface, true);
+        setSurfaceResolving(nvCtx->renderTarget, false);
+    }
+
+    // Keep the context ID update synchronized with context teardown and the
+    // next BeginPicture's read of the prior owner.
+    pthread_mutex_lock(&drv->objectCreationMutex);
+    surface->contextId = context;
+    pthread_mutex_unlock(&drv->objectCreationMutex);
+    surface->secondField = picParams->second_field;
+    surface->decodeFailed = status != VA_STATUS_SUCCESS;
+
+    // read == write means empty. Grow the ring before the producer catches the
+    // reader so queued surfaces cannot be overwritten or silently lost.
+    pthread_mutex_lock(&nvCtx->resolveMutex);
+    if (nvCtx->resolveThreadFailed || nvCtx->exiting) {
+        pthread_mutex_unlock(&nvCtx->resolveMutex);
+        setSurfaceResolving(surface, false);
+        endDecodeCall(drv, nvCtx);
+        return VA_STATUS_ERROR_OPERATION_FAILED;
+    }
+    if (nvCtx->surfaceQueueCapacity == 0 ||
+        (nvCtx->surfaceQueueWriteIdx + 1) % nvCtx->surfaceQueueCapacity == nvCtx->surfaceQueueReadIdx) {
+        size_t oldCapacity = nvCtx->surfaceQueueCapacity;
+        size_t newCapacity = oldCapacity == 0 ? SURFACE_QUEUE_SIZE : oldCapacity * 2;
+        if (newCapacity < oldCapacity || newCapacity > SIZE_MAX / sizeof(*nvCtx->surfaceQueue)) {
+            pthread_mutex_unlock(&nvCtx->resolveMutex);
+            setSurfaceResolving(surface, false);
+            endDecodeCall(drv, nvCtx);
+            return VA_STATUS_ERROR_ALLOCATION_FAILED;
+        }
+        NVSurface **expanded = calloc(newCapacity, sizeof(*expanded));
+        if (expanded == NULL) {
+            pthread_mutex_unlock(&nvCtx->resolveMutex);
+            setSurfaceResolving(surface, false);
+            endDecodeCall(drv, nvCtx);
+            return VA_STATUS_ERROR_ALLOCATION_FAILED;
+        }
+        size_t queued = oldCapacity == 0 ? 0 : oldCapacity - 1;
+        for (size_t i = 0; i < queued; i++) {
+            expanded[i] = nvCtx->surfaceQueue[(nvCtx->surfaceQueueReadIdx + i) % oldCapacity];
+        }
+        free(nvCtx->surfaceQueue);
+        nvCtx->surfaceQueue = expanded;
+        nvCtx->surfaceQueueCapacity = newCapacity;
+        nvCtx->surfaceQueueReadIdx = 0;
+        nvCtx->surfaceQueueWriteIdx = queued;
+    }
+    nvCtx->surfaceQueue[nvCtx->surfaceQueueWriteIdx] = surface;
+    nvCtx->surfaceQueueWriteIdx = (nvCtx->surfaceQueueWriteIdx + 1) % nvCtx->surfaceQueueCapacity;
+    nvCtx->lastQueuedSurface = surface;
     pthread_mutex_unlock(&nvCtx->resolveMutex);
 
     //Wake up the resolve thread
     pthread_cond_signal(&nvCtx->resolveCondition);
 
-    return VA_STATUS_SUCCESS;
+    endDecodeCall(drv, nvCtx);
+    return status;
 }
 
 static VAStatus nvSyncSurface(
@@ -1368,7 +3648,7 @@ static VAStatus nvSyncSurface(
     )
 {
     NVDriver *drv = (NVDriver*) ctx->pDriverData;
-    NVSurface *surface = getObjectPtr(drv, render_target);
+    NVSurface *surface = getObjectPtr(drv, OBJECT_TYPE_SURFACE, render_target);
 
     if (surface == NULL) {
         return VA_STATUS_ERROR_INVALID_SURFACE;
@@ -1376,13 +3656,7 @@ static VAStatus nvSyncSurface(
 
     //LOG("Syncing on surface: %d (%p)", surface->pictureIdx, surface);
 
-    //wait for resolve to occur before synchronising
-    pthread_mutex_lock(&surface->mutex);
-    if (surface->resolving) {
-        //LOG("Surface %d not resolved, waiting", surface->pictureIdx);
-        pthread_cond_wait(&surface->cond, &surface->mutex);
-    }
-    pthread_mutex_unlock(&surface->mutex);
+    waitSurfaceResolved(surface);
 
     //LOG("Surface %d resolved (%p)", surface->pictureIdx, surface);
 
@@ -1438,7 +3712,7 @@ static VAStatus nvQueryImageFormats(
 {
     NVDriver *drv = (NVDriver*) ctx->pDriverData;
 
-    LOG("In %s", __func__);
+    //LOG("In %s", __func__);
 
     *num_formats = 0;
     for (unsigned int i = NV_FORMAT_NONE + 1; i < ARRAY_SIZE(formatsInfo); i++) {
@@ -1474,7 +3748,7 @@ static VAStatus nvCreateImage(
     Object imageObj = allocateObject(drv, OBJECT_TYPE_IMAGE, sizeof(NVImage));
     image->image_id = imageObj->id;
 
-    LOG("created image id: %d", imageObj->id);
+    //LOG("created image id: %d", imageObj->id);
 
     NVImage *img = (NVImage*) imageObj->obj;
     img->width = width;
@@ -1512,9 +3786,9 @@ static VAStatus nvCreateImage(
      * An array indicating the scanline pitch in bytes for each plane.
      * Each plane may have a different pitch. Maximum 3 planes for planar formats
      */
-    image->pitches[0] = width * fmtInfo->bppc;
-    image->pitches[1] = width * fmtInfo->bppc;
-    image->pitches[2] = width * fmtInfo->bppc;
+    for (uint32_t i = 0; i < 3; i++) {
+        image->pitches[i] = i < fmtInfo->numPlanes ? (width >> p[i].ss.x) * fmtInfo->bppc * p[i].channelCount : 0;
+    }
     /*
      * An array indicating the byte offset from the beginning of the image data
      * to the start of each plane.
@@ -1532,7 +3806,7 @@ static VAStatus nvDeriveImage(
         VAImage *image     /* out */
     )
 {
-    LOG("In %s", __func__);
+    //LOG("In %s", __func__);
     //FAILED because we don't support it
     return VA_STATUS_ERROR_OPERATION_FAILED;
 }
@@ -1543,13 +3817,14 @@ static VAStatus nvDestroyImage(
     )
 {
     NVDriver *drv = (NVDriver*) ctx->pDriverData;
-    NVImage *img = (NVImage*) getObjectPtr(drv, image);
+    NVImage *img = (NVImage*) getObjectPtr(drv, OBJECT_TYPE_IMAGE, image);
 
     if (img == NULL) {
         return VA_STATUS_ERROR_INVALID_IMAGE;
     }
 
-    Object imageBufferObj = getObjectByPtr(drv, img->imageBuffer);
+    Object imageBufferObj = getObjectByPtr(drv, OBJECT_TYPE_BUFFER, img->imageBuffer);
+
     if (imageBufferObj != NULL) {
         if (img->imageBuffer->ptr != NULL) {
             free(img->imageBuffer->ptr);
@@ -1590,18 +3865,34 @@ static VAStatus nvGetImage(
 {
     NVDriver *drv = (NVDriver*) ctx->pDriverData;
 
-    NVSurface *surfaceObj = (NVSurface*) getObject(drv, surface)->obj;
-    NVImage *imageObj = (NVImage*) getObject(drv, image)->obj;
-    NVContext *context = (NVContext*) surfaceObj->context;
+    NVSurface *surfaceObj = (NVSurface*) getObjectPtr(drv, OBJECT_TYPE_SURFACE, surface);
+    NVImage *imageObj = (NVImage*) getObjectPtr(drv, OBJECT_TYPE_IMAGE, image);
+
+    if (surfaceObj == NULL) {
+        return VA_STATUS_ERROR_INVALID_SURFACE;
+    }
+
+    if (imageObj == NULL) {
+        return VA_STATUS_ERROR_INVALID_IMAGE;
+    }
+
     const NVFormatInfo *fmtInfo = &formatsInfo[imageObj->format];
     uint32_t offset = 0;
 
-    if (context == NULL) {
+    // The context may already have been destroyed; the resolved image still
+    // belongs to the surface and can be read without the context object.
+    if (surfaceObj->contextId == VA_INVALID_ID) {
         return VA_STATUS_ERROR_INVALID_CONTEXT;
     }
 
     //wait for the surface to be decoded
     nvSyncSurface(ctx, surface);
+
+    //A failed resolve may leave a surface without an image. Report the decode
+    //failure instead of dereferencing a null backing image in the copy below.
+    if (surfaceObj->backingImage == NULL) {
+        return VA_STATUS_ERROR_DECODING_ERROR;
+    }
 
     CHECK_CUDA_RESULT_RETURN(cu->cuCtxPushCurrent(drv->cudaContext), VA_STATUS_ERROR_OPERATION_FAILED);
     for (uint32_t i = 0; i < fmtInfo->numPlanes; i++) {
@@ -1614,17 +3905,16 @@ static VAStatus nvGetImage(
         .dstXInBytes = 0, .dstY = 0,
         .dstMemoryType = CU_MEMORYTYPE_HOST,
         .dstHost = (char *)imageObj->imageBuffer->ptr + offset,
-        .dstPitch = width * fmtInfo->bppc,
+        .dstPitch = (width >> p->ss.x) * fmtInfo->bppc * p->channelCount,
 
         .WidthInBytes = (width >> p->ss.x) * fmtInfo->bppc * p->channelCount,
         .Height = height >> p->ss.y
         };
 
         CUresult result = cu->cuMemcpy2D(&memcpy2d);
-        if (result != CUDA_SUCCESS)
-        {
-                LOG("cuMemcpy2D failed: %d", result);
-                return VA_STATUS_ERROR_DECODING_ERROR;
+        if (result != CUDA_SUCCESS) {
+            LOG("cuMemcpy2D failed: %d", result);
+            return VA_STATUS_ERROR_DECODING_ERROR;
         }
         offset += ((width * height) >> (p->ss.x + p->ss.y)) * fmtInfo->bppc * p->channelCount;
     }
@@ -1788,17 +4078,80 @@ static VAStatus nvQuerySurfaceAttributes(
 	)
 {
     NVDriver *drv = (NVDriver*) ctx->pDriverData;
-    NVConfig *cfg = (NVConfig*) getObjectPtr(drv, config);
+    NVConfig *cfg = (NVConfig*) getObjectPtr(drv, OBJECT_TYPE_CONFIG, config);
 
     if (cfg == NULL) {
         return VA_STATUS_ERROR_INVALID_CONFIG;
     }
 
-    LOG("with %d (%d) %p %d", cfg->cudaCodec, cfg->bitDepth, attrib_list, *num_attribs);
+    if (cfg->entrypoint == VAEntrypointVideoProc) {
+        if (num_attribs != NULL) {
+            *num_attribs = drv->supports16BitSurface ? 14 : 13;
+        }
+
+        if (attrib_list != NULL) {
+            attrib_list[0].type = VASurfaceAttribMinWidth;
+            attrib_list[0].flags = 0;
+            attrib_list[0].value.type = VAGenericValueTypeInteger;
+            attrib_list[0].value.value.i = 1;
+
+            attrib_list[1].type = VASurfaceAttribMinHeight;
+            attrib_list[1].flags = 0;
+            attrib_list[1].value.type = VAGenericValueTypeInteger;
+            attrib_list[1].value.value.i = 1;
+
+            attrib_list[2].type = VASurfaceAttribMaxWidth;
+            attrib_list[2].flags = 0;
+            attrib_list[2].value.type = VAGenericValueTypeInteger;
+            attrib_list[2].value.value.i = 16384;
+
+            attrib_list[3].type = VASurfaceAttribMaxHeight;
+            attrib_list[3].flags = 0;
+            attrib_list[3].value.type = VAGenericValueTypeInteger;
+            attrib_list[3].value.value.i = 16384;
+
+            int attrib_idx = 4;
+            attrib_list[attrib_idx].type = VASurfaceAttribPixelFormat;
+            attrib_list[attrib_idx].flags = 0;
+            attrib_list[attrib_idx].value.type = VAGenericValueTypeInteger;
+            attrib_list[attrib_idx].value.value.i = VA_FOURCC_NV12;
+            attrib_idx++;
+
+            if (drv->supports16BitSurface) {
+                attrib_list[attrib_idx].type = VASurfaceAttribPixelFormat;
+                attrib_list[attrib_idx].flags = 0;
+                attrib_list[attrib_idx].value.type = VAGenericValueTypeInteger;
+                attrib_list[attrib_idx].value.value.i = VA_FOURCC_P010;
+                attrib_idx++;
+            }
+
+            const uint32_t rgbFormats[] = {
+                VA_FOURCC_ARGB,
+                VA_FOURCC_XRGB,
+                VA_FOURCC_ABGR,
+                VA_FOURCC_XBGR,
+                VA_FOURCC_RGBA,
+                VA_FOURCC_RGBX,
+                VA_FOURCC_BGRA,
+                VA_FOURCC_BGRX
+            };
+            for (uint32_t i = 0; i < ARRAY_SIZE(rgbFormats); i++) {
+                attrib_list[attrib_idx].type = VASurfaceAttribPixelFormat;
+                attrib_list[attrib_idx].flags = 0;
+                attrib_list[attrib_idx].value.type = VAGenericValueTypeInteger;
+                attrib_list[attrib_idx].value.value.i = (int) rgbFormats[i];
+                attrib_idx++;
+            }
+        }
+
+        return VA_STATUS_SUCCESS;
+    }
+
+    //LOG("with %d (%d) %p %d", cfg->cudaCodec, cfg->bitDepth, attrib_list, *num_attribs);
 
     if (cfg->chromaFormat != cudaVideoChromaFormat_420 && cfg->chromaFormat != cudaVideoChromaFormat_444) {
         //TODO not sure what pixel formats are needed for 422 formats
-        LOG("Unknown chrome format: %d", cfg->chromaFormat);
+        LOG("Unknown chroma format: %d", cfg->chromaFormat);
         return VA_STATUS_ERROR_INVALID_CONFIG;
     }
 
@@ -1861,7 +4214,7 @@ static VAStatus nvQuerySurfaceAttributes(
         attrib_list[3].value.type = VAGenericValueTypeInteger;
         attrib_list[3].value.value.i = videoDecodeCaps.nMaxHeight;
 
-        LOG("Returning constraints: width: %d - %d, height: %d - %d", attrib_list[0].value.value.i, attrib_list[2].value.value.i, attrib_list[1].value.value.i, attrib_list[3].value.value.i);
+        //LOG("Returning constraints: width: %d - %d, height: %d - %d", attrib_list[0].value.value.i, attrib_list[2].value.value.i, attrib_list[1].value.value.i, attrib_list[3].value.value.i);
 
         int attrib_idx = 4;
 
@@ -2059,17 +4412,20 @@ static VAStatus nvExportSurfaceHandle(
         return VA_STATUS_ERROR_INVALID_SURFACE;
     }
 
-    NVSurface *surface = (NVSurface*) getObjectPtr(drv, surface_id);
+    NVSurface *surface = (NVSurface*) getObjectPtr(drv, OBJECT_TYPE_SURFACE, surface_id);
     if (surface == NULL) {
         return VA_STATUS_ERROR_INVALID_SURFACE;
     }
 
     //LOG("Exporting surface: %d (%p)", surface->pictureIdx, surface);
 
+    waitSurfaceResolved(surface);
+
     CHECK_CUDA_RESULT_RETURN(cu->cuCtxPushCurrent(drv->cudaContext), VA_STATUS_ERROR_OPERATION_FAILED);
 
     if (!drv->backend->realiseSurface(drv, surface)) {
         LOG("Unable to export surface");
+        CHECK_CUDA_RESULT_RETURN(cu->cuCtxPopCurrent(NULL), VA_STATUS_ERROR_OPERATION_FAILED);
         return VA_STATUS_ERROR_ALLOCATION_FAILED;
     }
 
@@ -2094,9 +4450,52 @@ static VAStatus nvTerminate( VADriverContextP ctx )
 
     CHECK_CUDA_RESULT_RETURN(cu->cuCtxPushCurrent(drv->cudaContext), VA_STATUS_ERROR_OPERATION_FAILED);
 
-    drv->backend->destroyAllBackingImage(drv);
+    // A resolver thread that refuses to join leaves live objects behind. We
+    // must NOT continue into the cleanup below: the thread still dereferences
+    // drv->cudaContext, drv->backend, drv->images and the exporter's DRM FD, so
+    // releaseExporter()/cuCtxDestroy()/free(drv) would be a use-after-free.
+    // Abandoning the instance is the safe outcome; destroyContext() retries the
+    // join so that reaching this is not a transient-drain accident. The cost is
+    // that `instances` is not decremented, so the process eventually stops
+    // being able to initialise a new driver instance.
+    if (!deleteAllObjects(drv)) {
+        LOG("Abandoning driver instance: a resolve thread did not shut down, "
+            "%zu object(s) still live", (size_t) drv->objects.size);
+        CHECK_CUDA_RESULT(cu->cuCtxPopCurrent(NULL));
+        return VA_STATUS_ERROR_OPERATION_FAILED;
+    }
 
-    deleteAllObjects(drv);
+    if (drv->videoProcModule != NULL) {
+        CHECK_CUDA_RESULT(cu->cuModuleUnload(drv->videoProcModule));
+        drv->videoProcModule = NULL;
+        drv->nv12ToArgbKernel = NULL;
+    }
+    if (drv->videoProcModuleP010 != NULL) {
+        CHECK_CUDA_RESULT(cu->cuModuleUnload(drv->videoProcModuleP010));
+        drv->videoProcModuleP010 = NULL;
+        drv->p010ToArgbKernel = NULL;
+    }
+    if (drv->videoProcYBuffer != 0) {
+        CHECK_CUDA_RESULT(cu->cuMemFree(drv->videoProcYBuffer));
+        drv->videoProcYBuffer = 0;
+    }
+    if (drv->videoProcUVBuffer != 0) {
+        CHECK_CUDA_RESULT(cu->cuMemFree(drv->videoProcUVBuffer));
+        drv->videoProcUVBuffer = 0;
+    }
+    if (drv->videoProcArgbBuffer != 0) {
+        CHECK_CUDA_RESULT(cu->cuMemFree(drv->videoProcArgbBuffer));
+        drv->videoProcArgbBuffer = 0;
+    }
+    free(drv->cpuVideoProcYBuffer);
+    free(drv->cpuVideoProcUVBuffer);
+    free(drv->cpuVideoProcArgbBuffer);
+    drv->cpuVideoProcYBuffer = NULL;
+    drv->cpuVideoProcUVBuffer = NULL;
+    drv->cpuVideoProcArgbBuffer = NULL;
+    drv->cpuVideoProcYBufferSize = 0;
+    drv->cpuVideoProcUVBufferSize = 0;
+    drv->cpuVideoProcArgbBufferSize = 0;
 
     drv->backend->releaseExporter(drv);
 
@@ -2106,6 +4505,8 @@ static VAStatus nvTerminate( VADriverContextP ctx )
     instances--;
     LOG("Now have %d (%d max) instances", instances, max_instances);
     pthread_mutex_unlock(&concurrency_mutex);
+
+    nvStatsLog(drv, "final");
 
     CHECK_CUDA_RESULT_RETURN(cu->cuCtxDestroy(drv->cudaContext), VA_STATUS_ERROR_OPERATION_FAILED);
     drv->cudaContext = NULL;
@@ -2224,6 +4625,12 @@ VAStatus __vaDriverInit_1_0(VADriverContextP ctx) {
     drv->cudaGpuId = gpu;
     //make sure that we want the default GPU, and that a DRM fd that we care about is passed in
     drv->drmFd = drmFd;
+    drv->maxDetachedBackingImageBytes =
+        parseEnvU64("NVD_MAX_DETACHED_BACKING_IMAGE_BYTES", defaultMaxDetachedBackingImageBytes(drv->cudaGpuId));
+    drv->maxDetachedBackingImages =
+        (uint32_t) parseEnvU64("NVD_MAX_DETACHED_BACKING_IMAGES", DEFAULT_MAX_DETACHED_BACKING_IMAGES);
+
+    nvStatsInit(drv);
 
     if (backend == EGL) {
         LOG("Selecting EGL backend");
@@ -2261,6 +4668,16 @@ VAStatus __vaDriverInit_1_0(VADriverContextP ctx) {
 
     if (CHECK_CUDA_RESULT(cu->cuCtxCreate(&drv->cudaContext, CU_CTX_SCHED_BLOCKING_SYNC, drv->cudaGpuId))) {
         drv->backend->releaseExporter(drv);
+        free(drv);
+        return VA_STATUS_ERROR_OPERATION_FAILED;
+    }
+
+    //CHECK_CUDA_RESULT_RETURN(cv->cuvidCtxLockCreate(&drv->vidLock, drv->cudaContext), VA_STATUS_ERROR_OPERATION_FAILED);
+
+    nvQueryConfigProfiles2(ctx, drv->profiles, &drv->profileCount);
+
+    if (drv->profileCount == 0) {
+        LOG("Hardware doesn't seem to support profiles, bailing out");
         free(drv);
         return VA_STATUS_ERROR_OPERATION_FAILED;
     }

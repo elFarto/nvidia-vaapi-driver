@@ -57,8 +57,10 @@ sources = [
     'src/h264.c',
     'src/hevc.c',
     'src/jpeg.c',
+    'src/kernels.c',
     'src/mpeg2.c',
     'src/mpeg4.c',
+    'src/stats.c',
     'src/vabackend.c',
     'src/vc1.c',
     'src/vp8.c',
@@ -83,6 +85,90 @@ shared_library(
     install_dir: nvidia_install_dir,
     gnu_symbol_visibility: 'hidden',
 )
+
+# AV1 streams can code their frames smaller than the sequence maximum
+# (frame_size_override_flag), which is what hardware encoders emit for 1080p
+# and 2160p since they pad to 16-pixel blocks. The driver has to hand NVDEC the
+# real frame size, and each reference's real size, or everything after a
+# keyframe decodes wrong. The test generates its own fixture and compares a
+# hardware decode against libdav1d; it skips itself when ffmpeg lacks the
+# SVT-AV1 encoder or the dav1d decoder.
+ffmpeg_prog = find_program('ffmpeg', required : false)
+if ffmpeg_prog.found()
+    test(
+        'av1_frame_size_override',
+        find_program('tests/test_av1_frame_size_override.sh'),
+        timeout : 120,
+        env : {
+            'LIBVA_DRIVER_NAME': 'nvidia',
+            'LIBVA_DRIVERS_PATH': meson.project_build_root(),
+            'LD_LIBRARY_PATH': meson.project_build_root(),
+        },
+    )
+
+    # Decoding into more than 32 distinct surfaces, which NVDEC can't address
+    # at once, so picture indices have to be reused (#397). Compares a hardware
+    # decode against FFmpeg's software decoder; skips itself without libx264.
+    test(
+        'picture_index_reuse',
+        find_program('tests/test_picture_index_reuse.sh'),
+        timeout : 120,
+        env : {
+            'LIBVA_DRIVER_NAME': 'nvidia',
+            'LIBVA_DRIVERS_PATH': meson.project_build_root(),
+            'LD_LIBRARY_PATH': meson.project_build_root(),
+        },
+    )
+
+    test(
+        'render_node_selection',
+        find_program('tests/test_render_node_selection.sh'),
+        timeout : 120,
+        env : {
+            'LIBVA_DRIVER_NAME': 'nvidia',
+            'LIBVA_DRIVERS_PATH': meson.project_build_root(),
+            'LD_LIBRARY_PATH': meson.project_build_root(),
+        },
+    )
+endif
+
+libva_drm_dep = dependency('libva-drm', required : false)
+if libva_drm_dep.found()
+    test_detached_backing_reimport = executable(
+        'test_detached_backing_reimport',
+        'tests/test_detached_backing_reimport.c',
+        dependencies : [
+            dependency('libva', version: '>= 1.8.0'),
+            libva_drm_dep,
+            dependency('libdrm', version: '>=2.4.60').partial_dependency(compile_args: true),
+        ],
+        build_by_default : false,
+    )
+
+    test(
+        'detached_backing_reimport',
+        test_detached_backing_reimport,
+        timeout : 60,
+        env : {
+            'LIBVA_DRIVER_NAME': 'nvidia',
+            'LIBVA_DRIVERS_PATH': meson.project_build_root(),
+            'NVD_BACKEND': 'direct',
+            'NVD_MAX_DETACHED_BACKING_IMAGES': '16',
+        },
+    )
+
+    test(
+        'detached_backing_reimport_zero_cache',
+        test_detached_backing_reimport,
+        timeout : 60,
+        env : {
+            'LIBVA_DRIVER_NAME': 'nvidia',
+            'LIBVA_DRIVERS_PATH': meson.project_build_root(),
+            'NVD_BACKEND': 'direct',
+            'NVD_MAX_DETACHED_BACKING_IMAGES': '0',
+        },
+    )
+endif
 
 meson.add_devenv(environment({
     'NVD_LOG': '1',

@@ -8,6 +8,7 @@ This is an VA-API implementation that uses NVDEC as a backend. This implementati
 - [Table of contents](#table-of-contents)
 - [Codec Support](#codec-support)
 - [Installation](#installation)
+  - [Quick install](#quick-install)
   - [Packaging status](#packaging-status)
   - [Building](#building)
   - [Removal](#removal)
@@ -53,6 +54,24 @@ To install and use `nvidia-vaapi-driver`, follow the steps in installation and c
 
 * NVIDIA driver series 470 or 500+
 
+## Quick install
+
+You can use the installer script to install the driver:
+
+```sh
+git clone https://github.com/elFarto/nvidia-vaapi-driver.git
+cd nvidia-vaapi-driver
+./install.sh --deps --clean
+```
+
+The installer builds the driver, backs up any existing `nvidia_drv_video.so`, installs the new driver into libva's driver directory, and runs a `vainfo` smoke test when possible. To skip dependency installation:
+
+```sh
+./install.sh --clean
+```
+
+The installer prints a rollback command if it replaced an existing driver.
+
 ## Packaging status
 
 <p align="top"><a href="https://repology.org/project/nvidia-vaapi-driver/versions"><img src="https://repology.org/badge/vertical-allrepos/nvidia-vaapi-driver.svg" alt="repology"><a href="https://repology.org/project/libva-nvidia-driver/versions"><img src="https://repology.org/badge/vertical-allrepos/libva-nvidia-driver.svg" alt="repology" align="top" width="%"></p>
@@ -70,8 +89,8 @@ You'll need `meson`, the `gstreamer-plugins-bad` library, and [`nv-codec-headers
 | Package manager | Packages                                        | Optional packages for additional codec support |
 |-----------------|-------------------------------------------------|------------------------------------------------|
 | pacman          | meson gst-plugins-bad ffnvcodec-headers         |                                                |
-| apt             | meson gstreamer1.0-plugins-bad libffmpeg-nvenc-dev libva-dev libegl-dev | libgstreamer-plugins-bad1.0-dev   |
-| yum/dnf         | meson libva-devel gstreamer1-plugins-bad-freeworld nv-codec-headers | gstreamer1-plugins-bad-free-devel |
+| apt             | meson gstreamer1.0-plugins-bad libffmpeg-nvenc-dev libva-dev libegl-dev libdrm-dev | libgstreamer-plugins-bad1.0-dev   |
+| yum/dnf         | meson libva-devel gstreamer1-plugins-bad-freeworld nv-codec-headers libdrm-devel | gstreamer1-plugins-bad-free-devel |
 
 Then run the following commands:
 
@@ -105,6 +124,9 @@ Environment variables used to control the behavior of this library.
 | `NVD_LOG` | Used to control logging. `1` to log to stdout, anything else to append to the given file. |
 | `NVD_MAX_INSTANCES` | Controls the maximum concurrent instances of the driver will be allowed per-process. This option is only really useful for older GPUs with not much VRAM, especially with Firefox on video heavy websites. |
 | `NVD_BACKEND` | Controls which backend this library uses. Either `egl`, or `direct` (default). See [direct backend](#direct-backend) for more details. |
+| `NVD_MAX_DETACHED_BACKING_IMAGE_BYTES` | Target upper bound (in bytes) on the size of the detached backing-image cache used by the direct backend to recycle decode surfaces across stream switches. Lower this on low-VRAM GPUs to reduce memory usage at the cost of more re-allocation when streams change. Set to `0` to reclaim every eligible detached image. Default: scales with the GPU — total VRAM / 64 (~1.6%), clamped to 64 MiB–512 MiB; falls back to `134217728` (128 MiB) if the VRAM size cannot be queried. |
+| `NVD_MAX_DETACHED_BACKING_IMAGES` | Target upper bound on the number of cached detached backing images. Set to `0` to reclaim every eligible detached image. Default: `16`. |
+| `NVD_SINGLE_BUFFER` | Set to `1` to make all planes share one DRM modifier, avoiding Chromium's modifier CHECK on small YUV surfaces (see [#474](https://github.com/elFarto/nvidia-vaapi-driver/issues/474)). Keep this setting local to the browser: per-plane importers such as mpv and GStreamer can misinterpret the shared-buffer layout. |
 
 ## Firefox
 
@@ -113,11 +135,12 @@ To use the driver with firefox you will need at least Firefox 96, `ffmpeg` compi
 
 | Option | Value | Reason |
 |---|---|---|
-| media.ffmpeg.vaapi.enabled | true | Required, enables the use of VA-API. |
+| media.ffmpeg.vaapi.enabled | true | Required until Firefox 137, enables the use of VA-API. |
+| media.hardware-video-decoding.force-enabled | true | Required since Firefox 137, enables hardware acceleration. |
 | media.rdd-ffmpeg.enabled | true | Required, default on FF97. Forces ffmpeg usage into the RDD process, rather than the content process. |
 | media.av1.enabled | false | Optional, disables AV1. If your GPU doesn't support AV1, this will prevent sites using it and falling back to software decoding. |
 | gfx.x11-egl.force-enabled | true | Required, this driver requires that Firefox use the EGL backend. It may be enabled by default. It is recommended to test it with the `MOZ_X11_EGL=1` environment variable before enabling it in the Firefox configuration. |
-| widget.dmabuf.force-enabled | true | Required on NVIDIA 470 series drivers, and currently **REQUIRED** on 500+ drivers due to a [Firefox change](https://bugzilla.mozilla.org/show_bug.cgi?id=1788573). Note that Firefox isn't coded to allow DMA-BUF support without GBM support, so it may not function completely correctly when it's forced on. |
+| widget.dmabuf.force-enabled | true | Required on NVIDIA 470 series drivers. Note that Firefox isn't coded to allow DMA-BUF support without GBM support, so it may not function completely correctly when it's forced on. |
 
 In addition the following environment variables need to be set. For permanent configuration `/etc/environment` may suffice.
 
@@ -126,6 +149,7 @@ In addition the following environment variables need to be set. For permanent co
 | MOZ_DISABLE_RDD_SANDBOX | 1 | Disables the sandbox for the RDD process that the decoder runs in. |
 | LIBVA_DRIVER_NAME | nvidia | Required for libva 2.20+, forces libva to load this driver. |
 | __EGL_VENDOR_LIBRARY_FILENAMES | /usr/share/glvnd/egl_vendor.d/10_nvidia.json | Required for the 470 driver series only. It overrides the list of drivers the glvnd library can use to prevent Firefox from using the MESA driver by mistake. |
+| CUDA_DISABLE_PERF_BOOST | 1 | Optional. Requires NVIDIA driver >= 580.105.08. Disables the forced power boost the GPU gets when CUDA is activated. This should reduce the power usage when decoding video. This setting is the equivilent of the 'CUDA Force P2' NVIDIA Profile Inspector setting on Windows. |
 
 When libva is used it will log out some information, which can be excessive when Firefox initalises it multiple times per page. This logging can be suppressed by adding the following line to the `/etc/libva.conf` file:
 ```
@@ -135,11 +159,12 @@ LIBVA_MESSAGING_LEVEL=1
 If you're using the Snap version of Firefox, it will be unable to access the host version of the driver that is installed.
 
 ## Chrome
-
 Accelerated video decoding has been reported to work on Chrome version >= 129 with NVIDIA driver version >= 565.57.01. It might work on slightly older versions of
 Chrome and/or NVIDIA driver, but glitches and bugs have been reported.
 
 These flags should suffice: `--enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiOnNvidiaGPUs,VaapiIgnoreDriverChecks`. Note that the [direct backend](#direct-backend) must be used.
+
+  On Wayland, also try `--ozone-platform=wayland` or `--ozone-platform-hint=auto`.
 
 While there is no official support, there is a community of users. If you encounter problems, you could leave a comment [here](../../issues/5).
 

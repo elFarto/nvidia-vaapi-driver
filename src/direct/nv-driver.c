@@ -1,3 +1,8 @@
+/*
+ * SPDX-License-Identifier: MIT
+ * Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ */
+
 #define _GNU_SOURCE 1
 
 #include <sys/ioctl.h>
@@ -5,12 +10,14 @@
 #include <unistd.h>
 #include <string.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <errno.h>
 
 #include <drm_fourcc.h>
 
 #include "nv-driver.h"
 #include <nvidia.h>
+#include <ctrl/ctrl2080/ctrl2080fb.h>
 
 #include "../vabackend.h"
 
@@ -25,18 +32,38 @@
 //Technically these can vary per architecture, but all the ones we support have the same values
 #define GOB_WIDTH_IN_BYTES  64
 #define GOB_HEIGHT_IN_BYTES 8
+#define SINGLE_BUFFER_PLANE_ALIGNMENT 65536
+
+// NVIDIA 545 appended numaNode to NV_MEMORY_ALLOCATION_PARAMS.  The vendored
+// definition predates that change, but RM derives the copy size from the memory
+// class and therefore copies the larger structure on newer drivers regardless
+// of the size supplied in NVOS64_PARAMETERS.  Keep storage for the appended
+// field so RM cannot read from and write past the end of the userspace object.
+typedef struct {
+    NV_MEMORY_ALLOCATION_PARAMS params;
+    NvS32 numaNode;
+} NV_MEMORY_ALLOCATION_PARAMS_545;
+
+// Check the wire layout explicitly so a vendored header update cannot silently
+// move numaNode or change the parameter size sent to older drivers.
+_Static_assert(sizeof(NV_MEMORY_ALLOCATION_PARAMS) == 120,
+               "pre-545 NVIDIA allocation parameters must be 120 bytes");
+_Static_assert(offsetof(NV_MEMORY_ALLOCATION_PARAMS_545, numaNode) == 120,
+               "NVIDIA 545 numaNode must be at byte 120");
+_Static_assert(sizeof(NV_MEMORY_ALLOCATION_PARAMS_545) == 128,
+               "NVIDIA 545 allocation parameters must be 128 bytes");
 
 static const NvHandle NULL_OBJECT;
 
-static bool nv_alloc_object(const int fd, const uint32_t driverMajorVersion, const NvHandle hRoot, const NvHandle hObjectParent,
-                            NvHandle* hObjectNew,const NvV32 hClass, const uint32_t paramSize, void* params) {
+static int nv_alloc_object_with_status(const int fd, const uint32_t driverMajorVersion, const NvHandle hRoot, const NvHandle hObjectParent,
+                                       NvHandle* hObjectNew, const NvV32 hClass, const uint32_t paramSize, void* params) {
     NVOS64_PARAMETERS alloc = {
         .hRoot = hRoot,
         .hObjectParent = hObjectParent,
         .hObjectNew = *hObjectNew,
         .hClass = hClass,
-        .pRightsRequested = (NvP64)NULL,
-        .pAllocParms = (NvP64)params,
+        .pRightsRequested = (NvP64)(uintptr_t)NULL,
+        .pAllocParms = (NvP64)(uintptr_t)params,
         .paramsSize = paramSize
     };
 
@@ -67,13 +94,25 @@ static bool nv_alloc_object(const int fd, const uint32_t driverMajorVersion, con
         status = (int) alloc.status;
     }
 
-    if (ret != 0 || status != NV_OK) {
-        LOG("nv_alloc_object failed: %d %X %d", ret, status, errno)
-        return false;
+    if (ret != 0) {
+        LOG("nv_alloc_object ioctl failed: %d %X %d", ret, status, errno)
+        return status != NV_OK ? status : NV_ERR_OPERATING_SYSTEM;
     }
 
-    *hObjectNew = alloc.hObjectNew;
+    if (status == NV_OK) {
+        *hObjectNew = alloc.hObjectNew;
+    }
 
+    return status;
+}
+
+static bool nv_alloc_object(const int fd, const uint32_t driverMajorVersion, const NvHandle hRoot, const NvHandle hObjectParent,
+                            NvHandle* hObjectNew, const NvV32 hClass, const uint32_t paramSize, void* params) {
+    int status = nv_alloc_object_with_status(fd, driverMajorVersion, hRoot, hObjectParent, hObjectNew, hClass, paramSize, params);
+    if (status != NV_OK) {
+        LOG("nv_alloc_object failed: %X", status)
+        return false;
+    }
     return true;
 }
 
@@ -105,7 +144,7 @@ static bool nv_rm_control(const int fd, const NvHandle hClient, const NvHandle h
         .hObject = hObject,
         .cmd = cmd,
         .flags = flags,
-        .params = (NvP64)params,
+        .params = (NvP64)(uintptr_t)params,
         .paramsSize = paramSize
     };
 
@@ -133,6 +172,7 @@ static NvU64 nv_sys_params(int fd) {
 
     return obj.memblock_size;
 }
+#endif
 
 static bool nv_card_info(int fd, nv_ioctl_card_info_t (*card_info)[32]) {
     int ret = ioctl(fd, _IOC(_IOC_READ|_IOC_WRITE, NV_IOCTL_MAGIC, NV_ESC_CARD_INFO, sizeof(nv_ioctl_card_info_t) * 32), card_info);
@@ -144,7 +184,6 @@ static bool nv_card_info(int fd, nv_ioctl_card_info_t (*card_info)[32]) {
 
     return ret == 0;
 }
-#endif
 
 static bool nv_attach_gpus(const int fd, uint32_t gpu) {
     const int ret = ioctl(fd, _IOC(_IOC_READ|_IOC_WRITE, NV_IOCTL_MAGIC, NV_ESC_ATTACH_GPUS_TO_FD, sizeof(gpu)), &gpu);
@@ -237,9 +276,22 @@ static bool nv0_register_fd(const int nv0_fd, int nvctl_fd) {
 }
 
 static bool get_device_info(const int fd, NVDriverContext *context) {
-    //NVIDIA driver v545.29.02 changed the devInfo struct, and partly broke it in the process
-    //...who adds a field to the middle of an existing struct....
-    if (context->driverMajorVersion >= 545 && context->driverMinorVersion >= 29) {
+    if (context->driverMajorVersion >= 575) {
+        struct drm_nvidia_get_dev_info_params_575 devInfo575;
+        const int ret = ioctl(fd, DRM_IOCTL_NVIDIA_GET_DEV_INFO_575, &devInfo575);
+
+        if (ret != 0) {
+            LOG("get_device_info failed: %d %d", ret, errno)
+            return false;
+        }
+
+        context->gpu_id = devInfo575.gpu_id;
+        context->sector_layout = devInfo575.sector_layout;
+        context->page_kind_generation = devInfo575.page_kind_generation;
+        context->generic_page_kind = devInfo575.generic_page_kind;
+    } else if (context->driverMajorVersion > 545 || (context->driverMajorVersion == 545 && context->driverMinorVersion >= 29)) {
+        //NVIDIA driver v545.29.02 changed the devInfo struct, and partly broke it in the process
+        //...who adds a field to the middle of an existing struct....
         struct drm_nvidia_get_dev_info_params_545 devInfo545;
         const int ret = ioctl(fd, DRM_IOCTL_NVIDIA_GET_DEV_INFO_545, &devInfo545);
 
@@ -277,14 +329,82 @@ bool get_device_uuid(const NVDriverContext *context, uint8_t uuid[16]) {
                  NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID_FLAGS_TYPE_SHA1
     };
     const int ret = nv_rm_control(context->nvctlFd, context->clientObject, context->clientObject, NV0000_CTRL_CMD_GPU_GET_UUID_FROM_GPU_ID, 0, sizeof(uuidParams), &uuidParams);
-    if (ret) {
+    if (ret == 1) {
+        for (int i = 0; i < 16; i++) {
+            uuid[i] = uuidParams.gpuUuid[i];
+        }
+
+        return true;
+    }
+
+    return false;
+}
+
+// Query memory architecture via RM control.
+// Returns true for unified memory (zero-FB) systems like Grace-Blackwell/Grace-Hopper.
+static bool query_ram_location(NVDriverContext *context) {
+    NV2080_CTRL_FB_GET_INFO_V2_PARAMS params = {
+        .fbInfoListSize = 3,
+        .fbInfoList = {
+            { .index = NV2080_CTRL_FB_INFO_INDEX_RAM_LOCATION, .data = 0 },
+            { .index = NV2080_CTRL_FB_INFO_INDEX_IS_ZERO_FB, .data = 0 },
+            { .index = NV2080_CTRL_FB_INFO_INDEX_COHERENCE_INFO, .data = 0 }
+        }
+    };
+
+    if (!nv_rm_control(context->nvctlFd, context->clientObject, context->subdeviceObject,
+                      NV2080_CTRL_CMD_FB_GET_INFO_V2, 0, sizeof(params), &params)) {
+        LOG("NV2080_CTRL_CMD_FB_GET_INFO_V2 failed, assuming discrete GPU");
         return false;
     }
 
-    for (int i = 0; i < 16; i++) {
-        uuid[i] = uuidParams.gpuUuid[i];
+    NvU32 ramLoc = params.fbInfoList[0].data;
+    NvU32 isZeroFb = params.fbInfoList[1].data;
+    NvU32 coherenceInfo = params.fbInfoList[2].data;
+
+    // Primary detection: IS_ZERO_FB indicates no dedicated VRAM (Grace-Blackwell/Grace-Hopper).
+    // RAM_LOCATION is currently hardcoded to GPU_DEDICATED in RM and cannot be relied upon.
+    bool unified = (isZeroFb == 1);
+
+    if (unified) {
+        LOG("Detected unified memory system (IS_ZERO_FB=1, COHERENCE=%s)",
+            coherenceInfo == NV2080_CTRL_FB_INFO_INDEX_COHERENCE_INFO_FULLY_COHERENT
+                ? "FULLY_COHERENT" : "NON_FULLY_COHERENT");
+    } else if (ramLoc == NV2080_CTRL_FB_INFO_RAM_LOCATION_SYS_SHARED) {
+        // Fallback: if RM ever fixes RAM_LOCATION, honour it
+        LOG("Detected unified memory system (RAM_LOCATION=SYS_SHARED)");
+        unified = true;
+    } else {
+        LOG("Detected discrete GPU (IS_ZERO_FB=0, RAM_LOCATION=0x%X)", ramLoc);
+    }
+    return unified;
+}
+
+static bool find_minor_number(const int nvctlFd, const uint32_t gpuId, uint32_t *minorNumber) {
+    nv_ioctl_card_info_t cards[32] = {0};
+    if (!nv_card_info(nvctlFd, &cards)) {
+        return false;
     }
 
+    for (int i = 0; i < 32; i++) {
+        if (cards[i].valid && cards[i].gpu_id == gpuId) {
+            *minorNumber = cards[i].minor_number;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static bool find_device_instance(const int nvctlFd, const NvHandle hClient, const uint32_t gpuId, NvU32 *deviceInstance) {
+    NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS params = {
+        .gpuId = gpuId
+    };
+    if (!nv_rm_control(nvctlFd, hClient, hClient, NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2, 0, sizeof(params), &params)) {
+        return false;
+    }
+
+    *deviceInstance = params.deviceInstance;
     return true;
 }
 
@@ -297,24 +417,35 @@ bool init_nvdriver(NVDriverContext *context, const int drmFd) {
         goto err;
     }
 
-    nv0Fd = open("/dev/nvidia0", O_RDWR|O_CLOEXEC);
-    if (nv0Fd == -1) {
-        goto err;
-    }
-
     //query the version of the api
     char *ver = NULL;
-    nv_get_versions(nvctlFd, &ver);
+    if (!nv_get_versions(nvctlFd, &ver) || ver == NULL) {
+        LOG("Failed to query NVIDIA kernel driver version")
+        free(ver);
+        goto err;
+    }
     context->driverMajorVersion = atoi(ver);
     context->driverMinorVersion = atoi(ver+4);
     LOG("NVIDIA kernel driver version: %s, major version: %d, minor version: %d", ver, context->driverMajorVersion, context->driverMinorVersion)
     free(ver);
 
     if (!get_device_info(drmFd, context)) {
-        return false;
+        goto err;
     }
 
     LOG("Got dev info: %x %x %x %x", context->gpu_id, context->sector_layout, context->page_kind_generation, context->generic_page_kind)
+
+    uint32_t minorNumber = 0;
+    if (!find_minor_number(nvctlFd, context->gpu_id, &minorNumber)) {
+        LOG("Unable to find the minor number of GPU %x, falling back to 0", context->gpu_id)
+    }
+
+    char nvDevicePath[32];
+    snprintf(nvDevicePath, sizeof(nvDevicePath), "/dev/nvidia%u", minorNumber);
+    nv0Fd = open(nvDevicePath, O_RDWR|O_CLOEXEC);
+    if (nv0Fd == -1) {
+        goto err;
+    }
 
     //allocate the root object
     bool ret = nv_alloc_object(nvctlFd, context->driverMajorVersion, NULL_OBJECT, NULL_OBJECT, &context->clientObject, NV01_ROOT_CLIENT, 0, (void*)0);
@@ -330,8 +461,15 @@ bool init_nvdriver(NVDriverContext *context, const int drmFd) {
         goto err;
     }
 
+    NvU32 deviceInstance = 0;
+    if (!find_device_instance(nvctlFd, context->clientObject, context->gpu_id, &deviceInstance)) {
+        LOG("Unable to find the device instance of GPU %x, falling back to 0", context->gpu_id)
+    }
+    LOG("Using %s, device instance %u", nvDevicePath, deviceInstance)
+
     //allocate the parent memory object
     NV0080_ALLOC_PARAMETERS deviceParams = {
+       .deviceId = deviceInstance,
        .hClientShare = context->clientObject
     };
 
@@ -370,6 +508,10 @@ bool init_nvdriver(NVDriverContext *context, const int drmFd) {
     context->drmFd = drmFd;
     context->nvctlFd = nvctlFd;
     context->nv0Fd = nv0Fd;
+
+    // Detect if this is a unified memory system (Grace-Blackwell/Grace-Hopper)
+    // Must be after context FD fields are set since query_ram_location uses context->nvctlFd
+    context->useSystemMemory = query_ram_location(context);
     //context->hasHugePage = vaParams.hugePageSize != 0;
 
     return true;
@@ -408,28 +550,53 @@ bool alloc_memory(const NVDriverContext *context, const uint32_t size, int *fd) 
     //allocate the buffer
     NvHandle bufferObject = {0};
 
-    NV_MEMORY_ALLOCATION_PARAMS memParams = {
-        .owner = context->clientObject,
-        .type = NVOS32_TYPE_IMAGE,
-        .flags = NVOS32_ALLOC_FLAGS_IGNORE_BANK_PLACEMENT |
-                 NVOS32_ALLOC_FLAGS_MAP_NOT_REQUIRED |
-                 NVOS32_ALLOC_FLAGS_PERSISTENT_VIDMEM,
-
-        .attr = DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG) |
-                DRF_DEF(OS32, _ATTR, _DEPTH, _UNKNOWN) |
-                DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR) |
-                DRF_DEF(OS32, _ATTR, _PHYSICALITY, _CONTIGUOUS),
-        .format = 0,
-        .width = 0,
-        .height = 0,
-        .size = size,
-        .alignment = 0, //see flags above
-        .attr2 = DRF_DEF(OS32, _ATTR2, _ZBC, _PREFER_NO_ZBC) |
-                 DRF_DEF(OS32, _ATTR2, _GPU_CACHEABLE, _YES)
+    // Choose memory class based on system type
+    NvU32 memoryClass;
+    NV_MEMORY_ALLOCATION_PARAMS_545 memParams = {
+        .params = {
+            .owner = context->clientObject,
+            .type = NVOS32_TYPE_IMAGE,
+            .format = 0,
+            .width = 0,
+            .height = 0,
+            .size = size,
+            .alignment = 0,
+            .attr2 = DRF_DEF(OS32, _ATTR2, _ZBC, _PREFER_NO_ZBC) |
+                     DRF_DEF(OS32, _ATTR2, _GPU_CACHEABLE, _YES)
+        },
+        .numaNode = NV0000_CTRL_NO_NUMA_NODE
     };
-    bool ret = nv_alloc_object(context->nvctlFd, context->driverMajorVersion, context->clientObject, context->deviceObject, &bufferObject, NV01_MEMORY_LOCAL_USER, sizeof(memParams), &memParams);
+
+    if (context->useSystemMemory) {
+        // Unified memory system (Grace-Blackwell/Grace-Hopper)
+        memoryClass = NV01_MEMORY_SYSTEM;
+        memParams.params.flags = NVOS32_ALLOC_FLAGS_IGNORE_BANK_PLACEMENT |
+                                 NVOS32_ALLOC_FLAGS_MAP_NOT_REQUIRED;
+        memParams.params.attr = DRF_DEF(OS32, _ATTR, _LOCATION, _PCI) |
+                                DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG) |
+                                DRF_DEF(OS32, _ATTR, _DEPTH, _UNKNOWN) |
+                                DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR) |
+                                DRF_DEF(OS32, _ATTR, _PHYSICALITY, _NONCONTIGUOUS);
+    } else {
+        // Discrete GPU with local video memory
+        memoryClass = NV01_MEMORY_LOCAL_USER;
+        memParams.params.flags = NVOS32_ALLOC_FLAGS_IGNORE_BANK_PLACEMENT |
+                                 NVOS32_ALLOC_FLAGS_MAP_NOT_REQUIRED |
+                                 NVOS32_ALLOC_FLAGS_PERSISTENT_VIDMEM;
+        memParams.params.attr = DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG) |
+                                DRF_DEF(OS32, _ATTR, _DEPTH, _UNKNOWN) |
+                                DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR) |
+                                DRF_DEF(OS32, _ATTR, _PHYSICALITY, _CONTIGUOUS);
+    }
+
+    const uint32_t memParamsSize = context->driverMajorVersion >= 545 ?
+        sizeof(memParams) : sizeof(memParams.params);
+    bool ret = nv_alloc_object(context->nvctlFd, context->driverMajorVersion,
+                               context->clientObject, context->deviceObject,
+                               &bufferObject, memoryClass, memParamsSize,
+                               &memParams);
     if (!ret) {
-        LOG("nv_alloc_object NV01_MEMORY_LOCAL_USER failed")
+        LOG("nv_alloc_object failed for memory class 0x%X", memoryClass)
         return false;
     }
 
@@ -477,126 +644,265 @@ bool alloc_memory(const NVDriverContext *context, const uint32_t size, int *fd) 
     return false;
 }
 
-uint32_t calculate_image_size(const NVDriverContext *context, NVDriverImage images[], const uint32_t width, const uint32_t height,
-                              const uint32_t bppc, const uint32_t numPlanes, const NVFormatPlane planes[]) {
-    //first figure out the gob layout
-    const uint32_t log2GobsPerBlockX = 0;
-    const uint32_t log2GobsPerBlockZ = 0;
+static uint32_t calculate_log2_gobs_per_block_y(const uint32_t height) {
+    uint32_t log2GobsPerBlockY = 4; // 16 gobs/block
 
-    uint32_t offset = 0;
-    for (uint32_t i = 0; i < numPlanes; i++) {
-        //calculate each planes dimensions and bpp
-        const uint32_t planeWidth = width >> planes[i].ss.x;
-        const uint32_t planeHeight = height >> planes[i].ss.y;
-        const uint32_t bytesPerPixel = planes[i].channelCount * bppc;
+    const uint64_t heightAndOneHalf = (uint64_t)height + ((uint64_t)height / 2ULL);
+    const uint64_t nvFermiBlockLinearGobHeight = GOB_HEIGHT_IN_BYTES;
 
-        //Depending on the height of the allocated image, the modifiers
-        //needed for the exported image to work correctly change. However, this can cause problems if the Y surface
-        //needs one modifier, and UV need another when attempting to use a single surface export (as only one modifier
-        //is possible). So for now we're just going to limit the minimum height to 88 pixels so we can use a single
-        //modifier.
-        //Update: with the single buffer export this no longer works, as we're only allowed one mod per fd when exporting
-        //so different memory layouts for different planes can't work. Luckily this only seems to effect videos <= 128 pixels high.
-        uint32_t log2GobsPerBlockY = 4;
-        //uint32_t log2GobsPerBlockY = (planeHeight < 88) ? 3 : 4;
-        //LOG("Calculated log2GobsPerBlockY: %dx%d == %d", planeWidth, planeHeight, log2GobsPerBlockY);
-
-        //These two seem to be correct, but it was discovered by trial and error so I'm not 100% sure
-        const uint32_t widthInBytes = ROUND_UP(planeWidth * bytesPerPixel, GOB_WIDTH_IN_BYTES << log2GobsPerBlockX);
-        const uint32_t alignedHeight = ROUND_UP(planeHeight, GOB_HEIGHT_IN_BYTES << log2GobsPerBlockY);
-
-        images[i].width = planeWidth;
-        images[i].height = alignedHeight;
-        images[i].offset = offset;
-        images[i].memorySize = widthInBytes * alignedHeight;
-        images[i].pitch = widthInBytes;
-        images[i].mods = DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, context->sector_layout, context->page_kind_generation, context->generic_page_kind, log2GobsPerBlockY);
-        images[i].fourcc = planes[i].fourcc;
-        images[i].log2GobsPerBlockX = log2GobsPerBlockX;
-        images[i].log2GobsPerBlockY = log2GobsPerBlockY;
-        images[i].log2GobsPerBlockZ = log2GobsPerBlockZ;
-
-        offset += images[i].memorySize;
-        offset = ROUND_UP(offset, 64);
+    // If we're wasting too much memory, cap the block height
+    while ((log2GobsPerBlockY > 0U) &&
+           (((nvFermiBlockLinearGobHeight * ((uint64_t)1ULL << log2GobsPerBlockY))) >
+            heightAndOneHalf)) {
+        log2GobsPerBlockY--;
     }
 
-    return offset;
+    // If there is more than one gob per block,
+    if (log2GobsPerBlockY > 0U) {
+
+        // Proposed shrunk block size.
+        // compute a new proposedBlockSize, based on a gob size that is half
+        // of the current value (log2 - 1).  the "if(log2 > 0)" above keeps this
+        // value always ">= 0".
+        uint32_t proposedBlockSize =
+            GOB_HEIGHT_IN_BYTES << (log2GobsPerBlockY - 1U);
+
+        // While the proposedBlockSize is greater than the image size,
+        while (proposedBlockSize >= height) {
+            // It's safe to cut the gobs per block in half.
+            --log2GobsPerBlockY;
+
+            // If we've hit 1 gob per block, stop.
+            if (log2GobsPerBlockY == 0U) {
+                break;
+            }
+            // Otherwise, divide the proposed block dimension/size by two.
+            proposedBlockSize /= 2U;
+        }
+    }
+
+    return log2GobsPerBlockY;
 }
 
-bool alloc_buffer(NVDriverContext *context, const uint32_t size, const NVDriverImage images[], int *fd1, int *fd2, int *drmFd) {
-    int memFd = -1;
-    const bool ret = alloc_memory(context, size, &memFd);
-    if (!ret) {
-        LOG("alloc_memory failed")
-        return false;
-    }
+uint32_t calculate_unified_image_layout(const NVDriverContext *context, NVDriverImage images[], const uint32_t width, const uint32_t height,
+                                        const uint32_t bppc, const uint32_t numPlanes, const NVFormatPlane planes[]) {
+     const uint32_t log2GobsPerBlockX = 0;
+     const uint32_t log2GobsPerBlockZ = 0;
 
-    //now export the dma-buf
-    //duplicate the fd so we don't invalidate it by importing it
-    const int memFd2 = dup(memFd);
-    if (memFd2 == -1) {
-        LOG("dup failed")
-        goto err;
-    }
+     uint32_t unifiedLog2Y = 0;
+     for (uint32_t i = 0; i < numPlanes; i++) {
+         const uint32_t planeHeight = height >> planes[i].ss.y;
+         const uint32_t log2Y = calculate_log2_gobs_per_block_y(planeHeight);
+         if (log2Y > unifiedLog2Y) {
+             unifiedLog2Y = log2Y;
+         }
+     }
 
-    struct NvKmsKapiPrivImportMemoryParams nvkmsParams = {
-        .memFd = memFd2,
-        .surfaceParams = {
-            .layout = NvKmsSurfaceMemoryLayoutBlockLinear,
-            .blockLinear = {
-                .genericMemory = 0,
-                .pitchInBlocks = images[0].pitch / GOB_WIDTH_IN_BYTES,
-                .log2GobsPerBlock.x = images[0].log2GobsPerBlockX,
-                .log2GobsPerBlock.y = images[0].log2GobsPerBlockY,
-                .log2GobsPerBlock.z = images[0].log2GobsPerBlockZ,
-            }
-        }
-    };
+     uint32_t offset = 0;
+     for (uint32_t i = 0; i < numPlanes; i++) {
+         const uint32_t log2GobsPerBlockY = unifiedLog2Y;
+         const uint32_t planeWidth = width >> planes[i].ss.x;
+         const uint32_t planeHeight = height >> planes[i].ss.y;
+         const uint32_t bytesPerPixel = planes[i].channelCount * bppc;
 
-    struct drm_nvidia_gem_import_nvkms_memory_params params = {
-        .mem_size = size,
-        .nvkms_params_ptr = (uint64_t) &nvkmsParams,
-        .nvkms_params_size = context->driverMajorVersion == 470 ? 0x20 : sizeof(nvkmsParams) //needs to be 0x20 in the 470 series driver
-    };
-    int drmret = ioctl(context->drmFd, DRM_IOCTL_NVIDIA_GEM_IMPORT_NVKMS_MEMORY, &params);
-    if (drmret != 0) {
-        LOG("DRM_IOCTL_NVIDIA_GEM_IMPORT_NVKMS_MEMORY failed: %d %d", drmret, errno)
-        goto err;
-    }
+         const uint32_t widthInBytes = ROUND_UP(planeWidth * bytesPerPixel, GOB_WIDTH_IN_BYTES << log2GobsPerBlockX);
+         const uint32_t alignedHeight = ROUND_UP(planeHeight, GOB_HEIGHT_IN_BYTES << log2GobsPerBlockY);
 
-    //export dma-buf
-    struct drm_prime_handle prime_handle = {
-        .handle = params.handle
-    };
-    drmret = ioctl(context->drmFd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &prime_handle);
-    if (drmret != 0) {
-        LOG("DRM_IOCTL_PRIME_HANDLE_TO_FD failed: %d %d", drmret, errno)
-        goto err;
-    }
+         images[i].width = planeWidth;
+         images[i].height = planeHeight;
+         images[i].offset = offset;
+         images[i].memorySize = widthInBytes * alignedHeight;
+         images[i].pitch = widthInBytes;
+         images[i].mods = DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, context->sector_layout, context->page_kind_generation, context->generic_page_kind, log2GobsPerBlockY);
+         images[i].fourcc = planes[i].fourcc;
+         images[i].log2GobsPerBlockX = log2GobsPerBlockX;
+         images[i].log2GobsPerBlockY = log2GobsPerBlockY;
+         images[i].log2GobsPerBlockZ = log2GobsPerBlockZ;
 
-    struct drm_gem_close gem_close = {
-        .handle = params.handle
-    };
-    drmret = ioctl(context->drmFd, DRM_IOCTL_GEM_CLOSE, &gem_close);
-    if (drmret != 0) {
-        LOG("DRM_IOCTL_GEM_CLOSE failed: %d %d", drmret, errno)
-        goto prime_err;
-    }
+         LOG_DEBUG("Unified layout plane %u: %ux%u offset=%u pitch=%u size=%u log2GobsPerBlockY=%u",
+                   i, images[i].width, images[i].height, images[i].offset, images[i].pitch, images[i].memorySize, log2GobsPerBlockY);
 
-    *fd1 = memFd;
-    *fd2 = memFd2;
-    *drmFd = prime_handle.fd;
-    return true;
+         offset += images[i].memorySize;
+         offset = ROUND_UP(offset, SINGLE_BUFFER_PLANE_ALIGNMENT);
+     }
+
+     return offset;
+}
+
+// Imports an already-allocated block-linear buffer (memFd) into NVKMS and exports
+// it as a PRIME dma-buf. On success a kept-alive dup of memFd is returned in *nvFd2
+// (needed for the later CUDA import) along with the exported dma-buf in *drmFd; the
+// caller retains ownership of memFd. On failure every fd allocated here is released
+// and memFd is left untouched for the caller to close.
+static bool import_and_export_buffer(const NVDriverContext *context, const int memFd, const uint32_t importSize,
+                                     const uint32_t pitchInBlocks, const uint32_t log2GobsPerBlockX,
+                                     const uint32_t log2GobsPerBlockY, const uint32_t log2GobsPerBlockZ,
+                                     int *nvFd2, int *drmFd) {
+     int memFd2 = dup(memFd);
+     if (memFd2 == -1) {
+         LOG("dup failed");
+         return false;
+     }
+
+     struct NvKmsKapiPrivImportMemoryParams nvkmsParams = {
+         .memFd = memFd2,
+         .surfaceParams = {
+             .layout = NvKmsSurfaceMemoryLayoutBlockLinear,
+             .blockLinear = {
+                 .genericMemory = context->useSystemMemory ? 1 : 0,
+                 .pitchInBlocks = pitchInBlocks,
+                 .log2GobsPerBlock.x = log2GobsPerBlockX,
+                 .log2GobsPerBlock.y = log2GobsPerBlockY,
+                 .log2GobsPerBlock.z = log2GobsPerBlockZ,
+             }
+         }
+     };
+
+     struct drm_nvidia_gem_import_nvkms_memory_params params = {
+         .mem_size = importSize,
+         .nvkms_params_ptr = (uint64_t)(uintptr_t)&nvkmsParams,
+         .nvkms_params_size = context->driverMajorVersion == 470 ? 0x20 : sizeof(nvkmsParams) //needs to be 0x20 in the 470 series driver
+     };
+
+     int drmret = ioctl(context->drmFd, DRM_IOCTL_NVIDIA_GEM_IMPORT_NVKMS_MEMORY, &params);
+     if (drmret != 0) {
+         LOG("DRM_IOCTL_NVIDIA_GEM_IMPORT_NVKMS_MEMORY failed: %d %d", drmret, errno);
+         goto err;
+     }
+
+     struct drm_prime_handle prime_handle = {
+         .handle = params.handle,
+         .fd = -1
+     };
+     drmret = ioctl(context->drmFd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &prime_handle);
+     if (drmret != 0) {
+         LOG("DRM_IOCTL_PRIME_HANDLE_TO_FD failed: %d %d", drmret, errno);
+         goto gem_err;
+     }
+
+     struct drm_gem_close gem_close = {
+         .handle = params.handle
+     };
+     drmret = ioctl(context->drmFd, DRM_IOCTL_GEM_CLOSE, &gem_close);
+     if (drmret != 0) {
+         LOG("DRM_IOCTL_GEM_CLOSE failed: %d %d", drmret, errno);
+         goto prime_err;
+     }
+
+     *nvFd2 = memFd2;
+     *drmFd = prime_handle.fd;
+     return true;
 
 prime_err:
-    if (prime_handle.fd > 0) {
-        close(prime_handle.fd);
-    }
+     if (prime_handle.fd >= 0) {
+         close(prime_handle.fd);
+     }
+
+gem_err:
+     {
+         struct drm_gem_close gem_close = {
+             .handle = params.handle
+         };
+         drmret = ioctl(context->drmFd, DRM_IOCTL_GEM_CLOSE, &gem_close);
+         if (drmret != 0) {
+             LOG("DRM_IOCTL_GEM_CLOSE cleanup failed: %d %d", drmret, errno);
+         }
+     }
 
 err:
-    if (memFd > 0) {
-        close(memFd);
-    }
+     if (memFd2 >= 0) {
+         close(memFd2);
+     }
 
-    return false;
+     return false;
 }
+
+bool alloc_buffer(NVDriverContext *context, const uint32_t totalSize, const NVDriverImage images[], int *nvFd, int *nvFd2, int *drmFd) {
+     int memFd = -1;
+     bool ret = alloc_memory(context, totalSize, &memFd);
+     if (!ret) {
+         LOG("alloc_memory failed");
+         return false;
+     }
+
+     const uint32_t pitchInBlocks = images[0].pitch / (GOB_WIDTH_IN_BYTES << images[0].log2GobsPerBlockX);
+     const uint32_t imageSizeInBytes = ROUND_UP(totalSize, 65536);
+
+     LOG_DEBUG("alloc_buffer: totalSize=%u importSize=%u pitchInBlocks=%u log2GobsPerBlockY=%u",
+               totalSize, imageSizeInBytes, pitchInBlocks, images[0].log2GobsPerBlockY);
+
+     int memFd2 = -1, primeFd = -1;
+     if (!import_and_export_buffer(context, memFd, imageSizeInBytes, pitchInBlocks,
+                                   images[0].log2GobsPerBlockX, images[0].log2GobsPerBlockY,
+                                   images[0].log2GobsPerBlockZ, &memFd2, &primeFd)) {
+         close(memFd);
+         return false;
+     }
+
+     *nvFd = memFd;
+     *nvFd2 = memFd2;
+     *drmFd = primeFd;
+     return true;
+}
+
+ bool alloc_image(NVDriverContext *context, uint32_t width, uint32_t height, uint8_t channels, uint8_t bitsPerChannel, uint32_t fourcc, NVDriverImage *image) {
+     uint32_t gobWidthInBytes = 64;
+     uint32_t gobHeightInBytes = 8;
+
+     uint32_t bytesPerChannel = bitsPerChannel/8;
+     uint32_t bytesPerPixel = channels * bytesPerChannel;
+
+     //first figure out the gob layout
+     uint32_t log2GobsPerBlockX = 0; //TODO not sure if these are the correct numbers to start with, but they're the largest ones i've seen used
+     uint32_t log2GobsPerBlockY = calculate_log2_gobs_per_block_y(height);
+     uint32_t log2GobsPerBlockZ = 0;
+
+     //LOG("Calculated GOB size: %dx%d (%dx%d)", gobWidthInBytes << log2GobsPerBlockX, gobHeightInBytes << log2GobsPerBlockY, log2GobsPerBlockX, log2GobsPerBlockY);
+
+     //These two seem to be correct, but it was discovered by trial and error so I'm not 100% sure
+     uint32_t widthInBytes = ROUND_UP(width * bytesPerPixel, gobWidthInBytes << log2GobsPerBlockX);
+     uint32_t alignedHeight = ROUND_UP(height, gobHeightInBytes << log2GobsPerBlockY);
+
+     uint32_t imageSizeInBytes = widthInBytes * alignedHeight;
+     uint32_t size = imageSizeInBytes;
+
+     //this gets us some memory, and the fd to import into cuda
+     int memFd = -1;
+     bool ret = alloc_memory(context, size, &memFd);
+     if (!ret) {
+         LOG("alloc_memory failed");
+         return false;
+     }
+
+     //now export the dma-buf
+     uint32_t pitchInBlocks = widthInBytes / gobWidthInBytes;
+
+     //TODO find the proper page size
+     imageSizeInBytes = ROUND_UP(imageSizeInBytes, 65536);
+
+     int memFd2 = -1, primeFd = -1;
+     if (!import_and_export_buffer(context, memFd, imageSizeInBytes, pitchInBlocks,
+                                   log2GobsPerBlockX, log2GobsPerBlockY, log2GobsPerBlockZ,
+                                   &memFd2, &primeFd)) {
+         close(memFd);
+         return false;
+     }
+
+     image->width = width;
+     image->height = height;
+     image->nvFd = memFd;
+     image->nvFd2 = memFd2; //not sure why we can't close this one, we shouldn't need it after importing the image
+     image->drmFd = primeFd;
+     image->mods = DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, context->sector_layout, context->page_kind_generation, context->generic_page_kind, log2GobsPerBlockY);
+     image->offset = 0;
+     image->pitch = widthInBytes;
+     image->memorySize = imageSizeInBytes;
+     image->fourcc = fourcc;
+     image->log2GobsPerBlockX = log2GobsPerBlockX;
+     image->log2GobsPerBlockY = log2GobsPerBlockY;
+     image->log2GobsPerBlockZ = log2GobsPerBlockZ;
+
+     //LOG("created image: %dx%d %lx %d %x", width, height, image->mods, widthInBytes, imageSizeInBytes);
+
+     return true;
+ }
