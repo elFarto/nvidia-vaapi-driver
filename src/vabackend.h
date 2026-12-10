@@ -145,6 +145,8 @@ typedef struct _BackingImage {
     atomic_uint borrowCount;
     bool        syncInitialized;
     bool        resolving;
+    //recorded after the last write into the image, protected by mutex
+    CUevent     writesDone;
     pthread_mutex_t mutex;
     pthread_cond_t  cond;
     void        *externalMapping;
@@ -344,6 +346,7 @@ typedef struct _NVCodec NVCodec;
 NVSurface *nvGetSurface(NVDriver *drv, VASurfaceID id);
 NVBuffer *nvGetBuffer(NVDriver *drv, VABufferID id);
 void nvSetSurfaceResolving(NVSurface *surface, bool resolving);
+bool nvSurfaceRecordWrites(NVDriver *drv, NVSurface *surface);
 
 typedef struct
 {
