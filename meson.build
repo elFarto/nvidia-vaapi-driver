@@ -132,6 +132,44 @@ if ffmpeg_prog.found()
     )
 endif
 
+libva_drm_dep = dependency('libva-drm', required : false)
+if libva_drm_dep.found()
+    test_detached_backing_reimport = executable(
+        'test_detached_backing_reimport',
+        'tests/test_detached_backing_reimport.c',
+        dependencies : [
+            dependency('libva', version: '>= 1.8.0'),
+            libva_drm_dep,
+            dependency('libdrm', version: '>=2.4.60').partial_dependency(compile_args: true),
+        ],
+        build_by_default : false,
+    )
+
+    test(
+        'detached_backing_reimport',
+        test_detached_backing_reimport,
+        timeout : 60,
+        env : {
+            'LIBVA_DRIVER_NAME': 'nvidia',
+            'LIBVA_DRIVERS_PATH': meson.project_build_root(),
+            'NVD_BACKEND': 'direct',
+            'NVD_MAX_DETACHED_BACKING_IMAGES': '16',
+        },
+    )
+
+    test(
+        'detached_backing_reimport_zero_cache',
+        test_detached_backing_reimport,
+        timeout : 60,
+        env : {
+            'LIBVA_DRIVER_NAME': 'nvidia',
+            'LIBVA_DRIVERS_PATH': meson.project_build_root(),
+            'NVD_BACKEND': 'direct',
+            'NVD_MAX_DETACHED_BACKING_IMAGES': '0',
+        },
+    )
+endif
+
 meson.add_devenv(environment({
     'NVD_LOG': '1',
     'LIBVA_DRIVER_NAME': 'nvidia',
