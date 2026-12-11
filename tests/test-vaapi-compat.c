@@ -1,6 +1,8 @@
 // Exercise private validation and descriptor ownership without a GPU. As in
 // test-direct-import.c, section GC drops the unrelated driver entrypoints.
 #include "../src/vabackend.c"
+#include "../src/encode.c"
+#include "../src/surface-import.c"
 
 #define REQUIRE(condition) do { \
     if (!(condition)) { \
@@ -72,7 +74,8 @@ static void testDescriptorOwnership(void) {
 }
 
 static void testCropping(void) {
-    NVContext context = {.width = 1920, .height = 1088};
+    struct NVEncodeContext state = {0};
+    NVContext context = {.width = 1920, .height = 1088, .encode = &state};
     VAEncSequenceParameterBufferH264 seq = {0};
     seq.picture_width_in_mbs = 120;
     seq.picture_height_in_mbs = 68;
@@ -81,7 +84,7 @@ static void testCropping(void) {
     seq.frame_cropping_flag = 1;
     seq.frame_crop_bottom_offset = 4;
     REQUIRE(applyH264EncodeCropping(&context, &seq) == VA_STATUS_SUCCESS);
-    REQUIRE(context.encodeCropWidth == 1920 && context.encodeCropHeight == 1080);
+    REQUIRE(context.encode->encodeCropWidth == 1920 && context.encode->encodeCropHeight == 1080);
     seq.frame_crop_right_offset = UINT32_MAX;
     REQUIRE(applyH264EncodeCropping(&context, &seq) == VA_STATUS_ERROR_INVALID_PARAMETER);
     seq.frame_crop_right_offset = 0;
@@ -104,15 +107,15 @@ static void testCropping(void) {
     REQUIRE(applyH264EncodeCropping(&context, &seq) == VA_STATUS_ERROR_INVALID_PARAMETER);
     context.width = 1920;
     context.height = 1080;
-    context.encodeSessionInitialized = true;
+    context.encode->encodeSessionInitialized = true;
     REQUIRE(applyH264EncodeCropping(&context, &seq) == VA_STATUS_SUCCESS);
     seq.frame_crop_bottom_offset = 5;
     REQUIRE(applyH264EncodeCropping(&context, &seq) == VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED);
     seq.frame_cropping_flag = 0;
     REQUIRE(applyH264EncodeCropping(&context, &seq) == VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED);
-    context.encodeSessionInitialized = false;
+    context.encode->encodeSessionInitialized = false;
     REQUIRE(applyH264EncodeCropping(&context, &seq) == VA_STATUS_SUCCESS);
-    REQUIRE(context.encodeCropWidth == 0 && context.encodeCropHeight == 0);
+    REQUIRE(context.encode->encodeCropWidth == 0 && context.encode->encodeCropHeight == 0);
     const unsigned dimensions[][2] = {{1920, 1080}, {1600, 900}, {640, 360}, {638, 358}};
     for (unsigned i = 0; i < ARRAY_SIZE(dimensions); i++) {
         const unsigned width = dimensions[i][0], height = dimensions[i][1];
@@ -124,7 +127,7 @@ static void testCropping(void) {
         seq.frame_crop_right_offset = (context.width - width) / 2;
         seq.frame_crop_bottom_offset = (context.height - height) / 2;
         REQUIRE(applyH264EncodeCropping(&context, &seq) == VA_STATUS_SUCCESS);
-        REQUIRE(context.encodeCropWidth == width && context.encodeCropHeight == height);
+        REQUIRE(context.encode->encodeCropWidth == width && context.encode->encodeCropHeight == height);
     }
 }
 
@@ -148,10 +151,12 @@ static CUresult CUDAAPI mockPadding(CUdeviceptr destination, const void *source,
 static void testStagingCopy(void) {
     CudaFunctions functions = {.cuMemcpy2D = mockCopy, .cuMemcpyHtoD = mockPadding};
     NVDriver drv = {.cu = &functions};
-    NVContext context = {
-        .drv = &drv, .width = 1920, .height = 1080,
+    struct NVEncodeContext state = {
         .encodeCropWidth = 1920, .encodeCropHeight = 1080,
         .encodeInputBuffer = 0x1000, .encodeInputFormat = NV_ENC_BUFFER_FORMAT_NV12,
+    };
+    NVContext context = {
+        .drv = &drv, .width = 1920, .height = 1080, .encode = &state,
     };
     BackingImage image = {.arrays = {(CUarray)0x10, (CUarray)0x20}};
     NVSurface surface = {
@@ -160,29 +165,54 @@ static void testStagingCopy(void) {
     };
     CudaFunctions *savedCuda = cu;
     cu = &functions;
-    expectedWidth = expectedPitch = context.encodeInputPitch = 1920;
+    expectedWidth = expectedPitch = context.encode->encodeInputPitch = 1920;
     REQUIRE(copySurfaceToEncodeInputBuffer(&context, &surface));
     REQUIRE(copyCalls == 2 && paddingCalls == 0);
     copyCalls = 0;
-    context.encodeCropWidth = context.encodeCropHeight = 0;
+    context.encode->encodeCropWidth = context.encode->encodeCropHeight = 0;
     REQUIRE(!copySurfaceToEncodeInputBuffer(&context, &surface));
     REQUIRE(copyCalls == 0);
-    context.encodeCropWidth = 1920;
-    context.encodeCropHeight = 1080;
+    context.encode->encodeCropWidth = 1920;
+    context.encode->encodeCropHeight = 1080;
     surface.height = 1078;
     REQUIRE(!copySurfaceToEncodeInputBuffer(&context, &surface));
     REQUIRE(copyCalls == 0);
     surface.height = 1088;
     surface.format = cudaVideoSurfaceFormat_P016;
-    context.encodeInputFormat = NV_ENC_BUFFER_FORMAT_YUV420_10BIT;
-    expectedPitch = context.encodeInputPitch = 4096;
+    context.encode->encodeInputFormat = NV_ENC_BUFFER_FORMAT_YUV420_10BIT;
+    expectedPitch = context.encode->encodeInputPitch = 4096;
     expectedWidth = 3840;
     REQUIRE(copySurfaceToEncodeInputBuffer(&context, &surface));
     REQUIRE(copyCalls == 2 && paddingCalls == 1620);
     cu = savedCuda;
 }
 
+static void testEncodeOptIn(void) {
+    const char *values[] = {"", "0", "false", "true", "yes", "01", "1 "};
+    REQUIRE(unsetenv("NVD_ENABLE_NVENC") == 0);
+    REQUIRE(!nvEncodeRequested());
+    for (unsigned i = 0; i < ARRAY_SIZE(values); i++) {
+        REQUIRE(setenv("NVD_ENABLE_NVENC", values[i], 1) == 0);
+        REQUIRE(!nvEncodeRequested());
+    }
+    REQUIRE(setenv("NVD_ENABLE_NVENC", "1", 1) == 0);
+    REQUIRE(nvEncodeRequested());
+    REQUIRE(unsetenv("NVD_ENABLE_NVENC") == 0);
+
+    NVDriver drv = {.supportsEncodeH264 = true};
+    struct VADriverContext context = {.pDriverData = &drv};
+    VAEntrypoint entries[3];
+    int count = 0;
+    REQUIRE(nvQueryConfigEntrypoints(&context, VAProfileNone, entries, &count) == VA_STATUS_SUCCESS);
+    REQUIRE(count == 1 && entries[0] == VAEntrypointVideoProc);
+    REQUIRE(nvQueryConfigEntrypoints(&context, VAProfileH264High, entries, &count) == VA_STATUS_ERROR_UNSUPPORTED_PROFILE);
+    REQUIRE(count == 0);
+    probeEncodeSupport(&drv);
+    REQUIRE(!drv.supportsEncodeH264 && drv.nv == NULL && nv == NULL);
+}
+
 int main(void) {
+    testEncodeOptIn();
     testDescriptorOwnership();
     testCropping();
     testStagingCopy();

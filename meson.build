@@ -52,7 +52,12 @@ sources = [
     'src/av1.c',
     'src/backend-common.c',
     'src/export-buf.c',
+    'src/egl-import.c',
+    'src/encode.c',
+    'src/surface-import.c',
     'src/direct/direct-export-buf.c',
+    'src/direct/direct-import.c',
+    'src/direct/direct-encode.c',
     'src/direct/nv-driver.c',
     'src/h264.c',
     'src/hevc.c',
@@ -99,8 +104,10 @@ if ffmpeg_prog.found()
         'av1_frame_size_override',
         find_program('tests/test_av1_frame_size_override.sh'),
         timeout : 120,
+        depends: nvidia_drv_video,
         env : {
             'LIBVA_DRIVER_NAME': 'nvidia',
+            'NVD_ENABLE_NVENC': '0',
             'LIBVA_DRIVERS_PATH': meson.project_build_root(),
             'LD_LIBRARY_PATH': meson.project_build_root(),
         },
@@ -113,10 +120,67 @@ if ffmpeg_prog.found()
         'picture_index_reuse',
         find_program('tests/test_picture_index_reuse.sh'),
         timeout : 120,
+        depends: nvidia_drv_video,
         env : {
             'LIBVA_DRIVER_NAME': 'nvidia',
+            'NVD_ENABLE_NVENC': '0',
             'LIBVA_DRIVERS_PATH': meson.project_build_root(),
             'LD_LIBRARY_PATH': meson.project_build_root(),
+        },
+    )
+
+    test(
+        'render_node_selection',
+        find_program('tests/test_render_node_selection.sh'),
+        timeout : 120,
+        depends: nvidia_drv_video,
+        env : {
+            'LIBVA_DRIVER_NAME': 'nvidia',
+            'NVD_ENABLE_NVENC': '0',
+            'LIBVA_DRIVERS_PATH': meson.project_build_root(),
+            'LD_LIBRARY_PATH': meson.project_build_root(),
+        },
+    )
+endif
+
+libva_drm_dep = dependency('libva-drm', required : false)
+if libva_drm_dep.found()
+    test_detached_backing_reimport = executable(
+        'test_detached_backing_reimport',
+        'tests/test_detached_backing_reimport.c',
+        dependencies : [
+            dependency('libva', version: '>= 1.8.0'),
+            libva_drm_dep,
+            dependency('libdrm', version: '>=2.4.60').partial_dependency(compile_args: true),
+        ],
+        build_by_default : false,
+    )
+
+    test(
+        'detached_backing_reimport',
+        test_detached_backing_reimport,
+        timeout : 60,
+        depends: nvidia_drv_video,
+        env : {
+            'LIBVA_DRIVER_NAME': 'nvidia',
+            'NVD_ENABLE_NVENC': '0',
+            'LIBVA_DRIVERS_PATH': meson.project_build_root(),
+            'NVD_BACKEND': 'direct',
+            'NVD_MAX_DETACHED_BACKING_IMAGES': '16',
+        },
+    )
+
+    test(
+        'detached_backing_reimport_zero_cache',
+        test_detached_backing_reimport,
+        timeout : 60,
+        depends: nvidia_drv_video,
+        env : {
+            'LIBVA_DRIVER_NAME': 'nvidia',
+            'NVD_ENABLE_NVENC': '0',
+            'LIBVA_DRIVERS_PATH': meson.project_build_root(),
+            'NVD_BACKEND': 'direct',
+            'NVD_MAX_DETACHED_BACKING_IMAGES': '0',
         },
     )
 endif
@@ -146,7 +210,7 @@ if host_machine.system() == 'linux'
         c_args: private_test_args,
         link_args: private_test_link_args,
     )
-    test('direct-import-ownership', direct_import_test)
+    test('direct-import-ownership', direct_import_test, suite: ['unit'])
     vaapi_compat_test = executable(
         'test-vaapi-compat',
         'tests/test-vaapi-compat.c',
@@ -155,12 +219,14 @@ if host_machine.system() == 'linux'
         c_args: private_test_args,
         link_args: private_test_link_args,
     )
-    test('vaapi-compat-validation', vaapi_compat_test)
+    test('vaapi-compat-validation', vaapi_compat_test, suite: ['unit'])
 endif
 
 test(
     'driver-artifact-smoke',
     sh_prog,
+    suite: ['unit'],
+    depends: nvidia_drv_video,
     args: [
         files('tests/driver-artifact-smoke.sh'),
         nvidia_drv_video_path,
@@ -170,6 +236,8 @@ test(
 test(
     'driver-exported-symbol-smoke',
     sh_prog,
+    suite: ['unit'],
+    depends: nvidia_drv_video,
     args: [
         files('tests/driver-exported-symbol-smoke.sh'),
         nvidia_drv_video_path,
@@ -177,6 +245,40 @@ test(
 )
 
 if get_option('runtime_tests')
+    encode_opt_in_test = executable(
+        'test-encode-opt-in',
+        'tests/test-encode-opt-in.c',
+        dependencies: [dependency('libva'), dependency('libva-drm'), cc.find_library('dl')],
+        c_args: ['-D_GNU_SOURCE'],
+    )
+    foreach mode : ['unset', '0', 'false', '', '1', 'mixed']
+        test(
+            'encode-opt-in-' + (mode == '' ? 'empty' : mode), encode_opt_in_test,
+            args: [mode],
+            depends: nvidia_drv_video,
+            env: environment({
+                'LIBVA_DRIVER_NAME': 'nvidia',
+                'LIBVA_DRIVERS_PATH': meson.project_build_root(),
+                'NVD_BACKEND': 'direct',
+                'NVD_ENABLE_NVENC': '0',
+            }),
+            suite: ['runtime'], timeout: 60, is_parallel: false,
+        )
+    endforeach
+    foreach mode : ['0', '1']
+        test(
+            'single-buffer-opt-in-' + mode, encode_opt_in_test,
+            args: [mode],
+            depends: nvidia_drv_video,
+            env: environment({
+                'LIBVA_DRIVER_NAME': 'nvidia',
+                'LIBVA_DRIVERS_PATH': meson.project_build_root(),
+                'NVD_BACKEND': 'direct',
+                'NVD_SINGLE_BUFFER': '1',
+            }),
+            suite: ['runtime'], timeout: 60, is_parallel: false,
+        )
+    endforeach
     surface_reimport_test = executable(
         'test-surface-reimport',
         'tests/test-surface-reimport.c',
@@ -185,8 +287,10 @@ if get_option('runtime_tests')
     )
     test(
         'surface-reimport', surface_reimport_test,
+        depends: nvidia_drv_video,
         env: environment({
             'LIBVA_DRIVER_NAME': 'nvidia',
+            'NVD_ENABLE_NVENC': '1',
             'LIBVA_DRIVERS_PATH': meson.project_build_root(),
             'NVD_BACKEND': 'direct',
             'NVD_DRM_PRIME_ASSUME_LINEAR': '0',
@@ -196,8 +300,10 @@ if get_option('runtime_tests')
     test(
         'surface-reimport-detached', surface_reimport_test,
         args: ['--destroy-original'],
+        depends: nvidia_drv_video,
         env: environment({
             'LIBVA_DRIVER_NAME': 'nvidia',
+            'NVD_ENABLE_NVENC': '1',
             'LIBVA_DRIVERS_PATH': meson.project_build_root(),
             'NVD_BACKEND': 'direct',
             'NVD_DRM_PRIME_ASSUME_LINEAR': '0',
@@ -213,8 +319,10 @@ if get_option('runtime_tests')
     test(
         'encode-crop', sh_prog,
         args: [files('tests/encode-crop.sh'), encode_crop_test],
+        depends: nvidia_drv_video,
         env: environment({
             'LIBVA_DRIVER_NAME': 'nvidia',
+            'NVD_ENABLE_NVENC': '1',
             'LIBVA_DRIVERS_PATH': meson.project_build_root(),
             'NVD_BACKEND': 'direct',
         }),
@@ -231,8 +339,10 @@ if get_option('runtime_tests')
             'encode-reconfigure-' + codec,
             encode_reconfigure_test,
             args: [codec],
+            depends: nvidia_drv_video,
             env: environment({
                 'LIBVA_DRIVER_NAME': 'nvidia',
+                'NVD_ENABLE_NVENC': '1',
                 'LIBVA_DRIVERS_PATH': meson.project_build_root(),
                 'NVD_BACKEND': 'direct',
             }),
@@ -245,8 +355,10 @@ if get_option('runtime_tests')
         'packed-headers-disabled',
         encode_reconfigure_test,
         args: ['h264', '--packed-headers-disabled'],
+        depends: nvidia_drv_video,
         env: environment({
             'LIBVA_DRIVER_NAME': 'nvidia',
+            'NVD_ENABLE_NVENC': '1',
             'LIBVA_DRIVERS_PATH': meson.project_build_root(),
             'NVD_BACKEND': 'direct',
             'NVD_DISABLE_CLIENT_PACKED_HEADERS': '1',
@@ -260,8 +372,10 @@ if get_option('runtime_tests')
         'driver-runtime-vaapi-smoke',
         sh_prog,
         args: [files('tests/driver-runtime-vaapi-smoke.sh')],
+        depends: nvidia_drv_video,
         env: environment({
             'LIBVA_DRIVER_NAME': 'nvidia',
+            'NVD_ENABLE_NVENC': '1',
             'LIBVA_DRIVERS_PATH': meson.project_build_root(),
         }),
         suite: ['runtime'],

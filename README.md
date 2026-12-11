@@ -1,6 +1,6 @@
 # nvidia-vaapi-driver
 
-This is a VA-API implementation that uses NVDEC for decode and includes experimental NVENC slice encode support (H.264/HEVC/AV1). This implementation is primarily designed to be used by Firefox for accelerated decode of web content. Chrome support requires an external hotpatch runtime; see the [Chrome](#chrome) section.
+This is a VA-API implementation that uses NVDEC for decode. This implementation is primarily designed to be used by Firefox for accelerated decode of web content. Experimental NVENC encoding is available only when explicitly enabled with `NVD_ENABLE_NVENC=1`. See the [Chrome](#chrome) section for browser-specific configuration.
 
 # Table of contents
 
@@ -8,7 +8,7 @@ This is a VA-API implementation that uses NVDEC for decode and includes experime
 - [Table of contents](#table-of-contents)
 - [Codec Support](#codec-support)
 - [Installation](#installation)
-  - [Quick install from this fork](#quick-install-from-this-fork)
+  - [Quick install](#quick-install)
   - [Packaging status](#packaging-status)
   - [Building](#building)
   - [Removal](#removal)
@@ -24,7 +24,13 @@ This is a VA-API implementation that uses NVDEC for decode and includes experime
 
 # Codec Support
 
-Hardware decoding is the primary target. Experimental H.264/HEVC/AV1 slice encode (`VAEntrypointEncSlice`) is available.
+Hardware decoding is the primary target. Experimental H.264/HEVC/AV1 slice encode (`VAEntrypointEncSlice`) is disabled by default.
+
+Set `NVD_ENABLE_NVENC=1` in the application's environment to enable encoding.
+Without this exact value, the driver does not load the NVENC library, probe
+encoding capabilities, or expose encode entrypoints. Decoding and VideoProc
+remain available. The setting is captured when each VA display is initialized;
+changing it does not enable encoding on an already initialized display.
 
 Encode entrypoints are capability-gated at runtime (NVENC GUID/CAPS probes), so `vainfo` is the source of truth for the exact profile list on your system.
 
@@ -109,7 +115,7 @@ Feel free to add your distributions package in an issue/PR, if it isn't on these
 
 You'll need `meson`, the `gstreamer-plugins-bad` library, and [`nv-codec-headers`](https://git.videolan.org/?p=ffmpeg/nv-codec-headers.git) installed.
 
-For newer encode paths (for example H.264 High10 and HEVC Main422_10), use recent `nv-codec-headers` (NVENC API 13+).
+Building this branch requires `nv-codec-headers` 13.0.19.0 or newer (NVENC API 13+).
 
 | Package manager | Packages                                        | Optional packages for additional codec support |
 |-----------------|-------------------------------------------------|------------------------------------------------|
@@ -149,6 +155,7 @@ Environment variables used to control the behavior of this library.
 | `NVD_LOG` | Used to control logging. `1` to log to stdout, anything else to append to the given file. |
 | `NVD_MAX_INSTANCES` | Controls the maximum concurrent instances of the driver will be allowed per-process. This option is only really useful for older GPUs with not much VRAM, especially with Firefox on video heavy websites. |
 | `NVD_BACKEND` | Controls which backend this library uses. Either `egl`, or `direct` (default). See [direct backend](#direct-backend) for more details. |
+| `NVD_ENABLE_NVENC` | Enable experimental NVENC encoding with exactly `1`. Unset, empty, `0`, and all other values disable it. |
 | `NVD_ENCODE_PROBE_CACHE` | Controls encode capability probe cache usage. Default enabled. Set `0` to disable both in-process and persistent probe caches. |
 | `NVD_PREFER_GPU_COPY_IMPORT` | Direct backend import policy override. Prefer GPU-copy path over direct-import for external DRM PRIME surfaces. |
 | `NVD_FORCE_CPU_COPY_IMPORT` | Direct backend import policy override. Force CPU-copy fallback path for external DRM PRIME surface import. |
@@ -162,12 +169,11 @@ Environment variables used to control the behavior of this library.
 | `NVD_DISABLE_CLIENT_PACKED_HEADERS` | Disable client packed headers and advertise no packed-header support. Clients requiring sequence headers for container extradata, including FFmpeg Matroska output, may reject this mode. The enable override takes precedence. |
 | `NVD_MAX_DETACHED_BACKING_IMAGE_BYTES` | Target upper bound (in bytes) on the size of the detached backing-image cache used by the direct backend to recycle decode surfaces across stream switches. Lower this on low-VRAM GPUs to reduce memory usage at the cost of more re-allocation when streams change. Set to `0` to reclaim every eligible detached image. Default: scales with the GPU — total VRAM / 64 (~1.6%), clamped to 64 MiB–512 MiB; falls back to `134217728` (128 MiB) if the VRAM size cannot be queried. |
 | `NVD_MAX_DETACHED_BACKING_IMAGES` | Target upper bound on the number of cached detached backing images. Set to `0` to reclaim every eligible detached image. Default: `16`. |
-
-On Linux, a detached image with DMA-BUF references held by the client is not eligible for reclamation. It may temporarily exceed either cache target and becomes eligible after the client closes those references.
+| `NVD_SINGLE_BUFFER` | Set to `1` to make all planes share one DRM modifier, avoiding Chromium's modifier CHECK on small YUV surfaces (see [#474](https://github.com/elFarto/nvidia-vaapi-driver/issues/474)). Keep this setting local to the browser: per-plane importers such as mpv and GStreamer can misinterpret the shared-buffer layout. |
 
 ### `NVD_ENCODE_PROBE_CACHE`
 
-Controls caching for NVENC capability probing during driver initialization.
+Controls caching for NVENC capability probing when `NVD_ENABLE_NVENC=1`.
 
 - `1` (default): enable both in-process cache and persistent cache file.
 - `0`: disable cache and run the full NVENC capability probe on each initialization.
@@ -175,12 +181,12 @@ Controls caching for NVENC capability probing during driver initialization.
 Example:
 
 ```bash
-NVD_ENCODE_PROBE_CACHE=0 vainfo --display drm --device /dev/dri/renderD128
+NVD_ENABLE_NVENC=1 NVD_ENCODE_PROBE_CACHE=0 vainfo --display drm --device /dev/dri/renderD128
 ```
 
 ### `NVD_DRM_PRIME_ASSUME_LINEAR`
 
-Controls the driver's behavior when a client uses plain `DRM_PRIME`
+With `NVD_ENABLE_NVENC=1`, controls the driver's behavior when a client uses plain `DRM_PRIME`
 (`VASurfaceAttribExternalBuffers`) instead of `DRM_PRIME_2`.
 
 Plain `DRM_PRIME` does not carry explicit DRM modifier metadata. By default, the
@@ -246,35 +252,23 @@ LIBVA_MESSAGING_LEVEL=1
 If you're using the Snap version of Firefox, it will be unable to access the host version of the driver that is installed.
 
 ## Chrome
+Accelerated video decoding has been reported to work on Chrome version >= 129 with NVIDIA driver version >= 565.57.01. It might work on slightly older versions of
+Chrome and/or NVIDIA driver, but glitches and bugs have been reported.
 
-Stock Chrome does not use this driver on NVIDIA through the normal upstream
-Chrome path. For Chrome testing, use
-[`ntoskrnl7/chrome-vaapi-hotpatch`](https://github.com/ntoskrnl7/chrome-vaapi-hotpatch).
+These flags should suffice: `--enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiOnNvidiaGPUs,VaapiIgnoreDriverChecks`. Note that the [direct backend](#direct-backend) must be used.
 
-That project runs copied or injected Chrome runtime paths without overwriting
-the system Chrome binary. With this driver's experimental `nvenc` branch, the
-hotpatch runtime can route official Google Chrome through VA-API paths for
-WebCodecs H.264 encode, H.265/HEVC encode, and HEVC decode verification.
+  On Wayland, also try `--ozone-platform=wayland` or `--ozone-platform-hint=auto`.
 
-For NVIDIA, build and install this branch first, or point Chrome at the build
-directory:
+While there is no official support, there is a community of users. If you encounter problems, you could leave a comment [here](../../issues/5).
 
-```bash
-LIBVA_DRIVERS_PATH=/path/to/nvidia-vaapi-driver/build \
-LIBVA_DRIVER_NAME=nvidia \
-CHROME_H265_VAAPI_DRIVER=nvidia \
-  /path/to/chrome-vaapi-hotpatch/run-h264-h265-vaapi.sh
-```
 
-For H.264-only encode testing, use the hotpatch project's
-`run-h264-vaapi.sh`. Use `vainfo` with the same `LIBVA_DRIVER_NAME` and
-`LIBVA_DRIVERS_PATH` environment to confirm the decode and encode entrypoints
-advertised by this driver on the target machine.
+### Experimental Chrome encoding
 
-The direct backend currently allocates native NV12 surfaces as separate plane
-buffers. Legacy reimports of the driver's own exports recover the missing plane
-and modifier metadata; this does not provide a general single-buffer export
-path. Browser flags alone are not a substitute for the hotpatch integration.
+Chrome encoding has been tested with the external
+[chrome-vaapi-hotpatch](https://github.com/ntoskrnl7/chrome-vaapi-hotpatch) runtime.
+This is separate from the upstream Chrome decoding instructions above. Enable
+this driver's experimental encoder explicitly with `NVD_ENABLE_NVENC=1`.
+
 
 ## MPV
 
@@ -319,6 +313,7 @@ ffmpeg -hide_banner \
   -i input.mp4 -f null -
 
 # Encode check (H.264 example)
+export NVD_ENABLE_NVENC=1
 ffmpeg -hide_banner \
   -vaapi_device /dev/dri/renderD128 \
   -f lavfi -i testsrc2=size=192x192:rate=30 -t 3 \
@@ -390,6 +385,15 @@ with decoder errors treated as failures. It does not establish image quality
 or verify that a client preserved the requested high-bit-depth pixel format.
 
 GPU-independent CUDA import ownership tests run with the default `meson test`.
+For machines without an NVIDIA GPU, use `meson test -C build --suite unit`;
+this is also the test suite used by GitHub CI.
+With runtime tests enabled, `encode-opt-in-*` checks that encoding is disabled
+unless explicitly requested, that disabled instances do not load the NVENC
+library, and that decode and VPP remain available. `single-buffer-opt-in-*`
+checks `NVD_SINGLE_BUFFER` with encoding both disabled and enabled. The encode
+runtime tests set `NVD_ENABLE_NVENC=1` themselves; upstream decode regression
+tests run with encoding disabled.
+
 With runtime tests enabled, `encode-reconfigure-h264` and
 `encode-reconfigure-hevc` change bitrate and frame rate within one session,
 check that encoded output sizes follow the changes, and verify negotiated

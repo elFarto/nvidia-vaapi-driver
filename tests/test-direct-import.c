@@ -1,6 +1,7 @@
 // Exercise the private helper with CUDA failures injected below. Section GC
 // keeps the unrelated exporter paths out of this GPU-independent executable.
 #include "../src/direct/direct-export-buf.c"
+#include "../src/direct/direct-import.c"
 
 #define REQUIRE(condition) do { \
     if (!(condition)) { \
@@ -109,7 +110,7 @@ static void runCase(bool dmaBuf, unsigned failMaps, bool failImport,
     };
     NVDriver driver = {.cu = &functions};
     NVDriverImage image = {
-        .nvFd = source, .nvFd2 = source,
+        .nvFd = source,
         .useDmaBufHandle = dmaBuf,
         .memorySize = 4096, .width = 64, .height = 64, .pitch = 64,
     };
@@ -117,14 +118,14 @@ static void runCase(bool dmaBuf, unsigned failMaps, bool failImport,
     REQUIRE(import_to_cuda_buffer(&driver, &image, &imported) == expectSuccess);
     REQUIRE(importCalls == (dmaBuf && (failMaps || failImport) ? 2u : 1u));
     if (expectSuccess) {
-        REQUIRE(image.nvFd == 0 && image.nvFd2 == 0);
+        REQUIRE(image.nvFd == 0);
         REQUIRE(fcntl(source, F_GETFD) == -1 && errno == EBADF);
         REQUIRE(imported.mappedBuffer == 0x1000 && imported.mappedBufferSize == 4096);
         reuseFd = false;
         REQUIRE(mockDestroy(imported.extMem) == CUDA_SUCCESS);
     } else {
         struct stat remaining;
-        REQUIRE(image.nvFd == source && image.nvFd2 == source);
+        REQUIRE(image.nvFd == source);
         REQUIRE(fstat(source, &remaining) == 0);
         REQUIRE(remaining.st_dev == sourceStat.st_dev && remaining.st_ino == sourceStat.st_ino);
         REQUIRE(imported.extMem == NULL && imported.mappedBuffer == 0);
@@ -136,6 +137,13 @@ static void runCase(bool dmaBuf, unsigned failMaps, bool failImport,
 }
 
 int main(void) {
+    BackingImage tracked = {0}, borrowed = {0};
+    REQUIRE(directResourcesIdle());
+    directNoteBackingCreate(&tracked);
+    directNoteBackingDestroy(&borrowed);
+    REQUIRE(!directResourcesIdle());
+    directNoteBackingDestroy(&tracked);
+    REQUIRE(directResourcesIdle());
     runCase(true, 0, false, false, true);
     runCase(true, 1, false, false, true);
     runCase(true, 1, false, true, true);

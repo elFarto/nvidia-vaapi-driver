@@ -173,6 +173,7 @@ static NvU64 nv_sys_params(int fd) {
 
     return obj.memblock_size;
 }
+#endif
 
 static bool nv_card_info(int fd, nv_ioctl_card_info_t (*card_info)[32]) {
     int ret = ioctl(fd, _IOC(_IOC_READ|_IOC_WRITE, NV_IOCTL_MAGIC, NV_ESC_CARD_INFO, sizeof(nv_ioctl_card_info_t) * 32), card_info);
@@ -184,7 +185,6 @@ static bool nv_card_info(int fd, nv_ioctl_card_info_t (*card_info)[32]) {
 
     return ret == 0;
 }
-#endif
 
 static bool nv_attach_gpus(const int fd, uint32_t gpu) {
     const int ret = ioctl(fd, _IOC(_IOC_READ|_IOC_WRITE, NV_IOCTL_MAGIC, NV_ESC_ATTACH_GPUS_TO_FD, sizeof(gpu)), &gpu);
@@ -381,17 +381,40 @@ static bool query_ram_location(NVDriverContext *context) {
     return unified;
 }
 
+static bool find_minor_number(const int nvctlFd, const uint32_t gpuId, uint32_t *minorNumber) {
+    nv_ioctl_card_info_t cards[32] = {0};
+    if (!nv_card_info(nvctlFd, &cards)) {
+        return false;
+    }
+
+    for (int i = 0; i < 32; i++) {
+        if (cards[i].valid && cards[i].gpu_id == gpuId) {
+            *minorNumber = cards[i].minor_number;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static bool find_device_instance(const int nvctlFd, const NvHandle hClient, const uint32_t gpuId, NvU32 *deviceInstance) {
+    NV0000_CTRL_GPU_GET_ID_INFO_V2_PARAMS params = {
+        .gpuId = gpuId
+    };
+    if (!nv_rm_control(nvctlFd, hClient, hClient, NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2, 0, sizeof(params), &params)) {
+        return false;
+    }
+
+    *deviceInstance = params.deviceInstance;
+    return true;
+}
+
 bool init_nvdriver(NVDriverContext *context, const int drmFd) {
     LOG("Initing nvdriver...")
     int nv0Fd = -1;
 
     int nvctlFd = open("/dev/nvidiactl", O_RDWR|O_CLOEXEC);
     if (nvctlFd == -1) {
-        goto err;
-    }
-
-    nv0Fd = open("/dev/nvidia0", O_RDWR|O_CLOEXEC);
-    if (nv0Fd == -1) {
         goto err;
     }
 
@@ -413,6 +436,18 @@ bool init_nvdriver(NVDriverContext *context, const int drmFd) {
 
     LOG("Got dev info: %x %x %x %x", context->gpu_id, context->sector_layout, context->page_kind_generation, context->generic_page_kind)
 
+    uint32_t minorNumber = 0;
+    if (!find_minor_number(nvctlFd, context->gpu_id, &minorNumber)) {
+        LOG("Unable to find the minor number of GPU %x, falling back to 0", context->gpu_id)
+    }
+
+    char nvDevicePath[32];
+    snprintf(nvDevicePath, sizeof(nvDevicePath), "/dev/nvidia%u", minorNumber);
+    nv0Fd = open(nvDevicePath, O_RDWR|O_CLOEXEC);
+    if (nv0Fd == -1) {
+        goto err;
+    }
+
     //allocate the root object
     bool ret = nv_alloc_object(nvctlFd, context->driverMajorVersion, NULL_OBJECT, NULL_OBJECT, &context->clientObject, NV01_ROOT_CLIENT, 0, (void*)0);
     if (!ret) {
@@ -427,8 +462,15 @@ bool init_nvdriver(NVDriverContext *context, const int drmFd) {
         goto err;
     }
 
+    NvU32 deviceInstance = 0;
+    if (!find_device_instance(nvctlFd, context->clientObject, context->gpu_id, &deviceInstance)) {
+        LOG("Unable to find the device instance of GPU %x, falling back to 0", context->gpu_id)
+    }
+    LOG("Using %s, device instance %u", nvDevicePath, deviceInstance)
+
     //allocate the parent memory object
     NV0080_ALLOC_PARAMETERS deviceParams = {
+       .deviceId = deviceInstance,
        .hClientShare = context->clientObject
     };
 
@@ -535,7 +577,7 @@ bool alloc_memory(const NVDriverContext *context, const uint32_t size, int *fd) 
                                 DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG) |
                                 DRF_DEF(OS32, _ATTR, _DEPTH, _UNKNOWN) |
                                 DRF_DEF(OS32, _ATTR, _FORMAT, _BLOCK_LINEAR) |
-                                DRF_DEF(OS32, _ATTR, _PHYSICALITY, _CONTIGUOUS);
+                                DRF_DEF(OS32, _ATTR, _PHYSICALITY, _NONCONTIGUOUS);
     } else {
         // Discrete GPU with local video memory
         memoryClass = NV01_MEMORY_LOCAL_USER;
@@ -644,39 +686,22 @@ static uint32_t calculate_log2_gobs_per_block_y(const uint32_t height) {
 }
 
 uint32_t calculate_unified_image_layout(const NVDriverContext *context, NVDriverImage images[], const uint32_t width, const uint32_t height,
-                                        const uint32_t bppc, const uint32_t numPlanes, const NVFormatPlane planes[],
-                                        const bool unifyBlockHeight) {
+                                        const uint32_t bppc, const uint32_t numPlanes, const NVFormatPlane planes[]) {
      const uint32_t log2GobsPerBlockX = 0;
      const uint32_t log2GobsPerBlockZ = 0;
 
-     // Each plane's natural block height comes from its own (subsampled) height. How
-     // we use it depends on how the planes get exported:
-     //   - Packed into one shared buffer (single-buffer export): every plane must
-     //     advertise the same DRM modifier, so unify to the largest block height.
-     //     Over-aligning a short plane wastes a little memory but is harmless;
-     //     under-aligning would corrupt it.
-     //   - One dma-buf object per plane (multi-object export): each plane carries its
-     //     own modifier, so keep the exact per-plane value and match what the decoder
-     //     actually produces. A small chroma plane (e.g. a 168x96 video, whose chroma
-     //     is short enough to need a smaller block than luma) is tiled by NVDEC with
-     //     its own block height; forcing it to luma's larger block makes the importer
-     //     detile it wrong -> green chroma.
-     uint32_t perPlaneLog2Y[3] = { 0 };
+     uint32_t unifiedLog2Y = 0;
      for (uint32_t i = 0; i < numPlanes; i++) {
          const uint32_t planeHeight = height >> planes[i].ss.y;
-         perPlaneLog2Y[i] = calculate_log2_gobs_per_block_y(planeHeight);
-     }
-
-     uint32_t unifiedLog2Y = perPlaneLog2Y[0];
-     for (uint32_t i = 1; i < numPlanes; i++) {
-         if (perPlaneLog2Y[i] > unifiedLog2Y) {
-             unifiedLog2Y = perPlaneLog2Y[i];
+         const uint32_t log2Y = calculate_log2_gobs_per_block_y(planeHeight);
+         if (log2Y > unifiedLog2Y) {
+             unifiedLog2Y = log2Y;
          }
      }
 
      uint32_t offset = 0;
      for (uint32_t i = 0; i < numPlanes; i++) {
-         const uint32_t log2GobsPerBlockY = unifyBlockHeight ? unifiedLog2Y : perPlaneLog2Y[i];
+         const uint32_t log2GobsPerBlockY = unifiedLog2Y;
          const uint32_t planeWidth = width >> planes[i].ss.x;
          const uint32_t planeHeight = height >> planes[i].ss.y;
          const uint32_t bytesPerPixel = planes[i].channelCount * bppc;
@@ -706,22 +731,15 @@ uint32_t calculate_unified_image_layout(const NVDriverContext *context, NVDriver
 }
 
 // Imports an already-allocated block-linear buffer (memFd) into NVKMS and exports
-// it as a PRIME dma-buf. On success a kept-alive dup of memFd is returned in *nvFd2
-// (needed for the later CUDA import) along with the exported dma-buf in *drmFd; the
+// it as a PRIME dma-buf. On success the exported dma-buf os returned in *drmFd; the
 // caller retains ownership of memFd. On failure every fd allocated here is released
 // and memFd is left untouched for the caller to close.
 static bool import_and_export_buffer(const NVDriverContext *context, const int memFd, const uint32_t importSize,
                                      const uint32_t pitchInBlocks, const uint32_t log2GobsPerBlockX,
                                      const uint32_t log2GobsPerBlockY, const uint32_t log2GobsPerBlockZ,
-                                     int *nvFd2, int *drmFd) {
-     int memFd2 = dup(memFd);
-     if (memFd2 == -1) {
-         LOG("dup failed");
-         return false;
-     }
-
+                                     int *drmFd) {
      struct NvKmsKapiPrivImportMemoryParams nvkmsParams = {
-         .memFd = memFd2,
+         .memFd = memFd,
          .surfaceParams = {
              .layout = NvKmsSurfaceMemoryLayoutBlockLinear,
              .blockLinear = {
@@ -765,7 +783,6 @@ static bool import_and_export_buffer(const NVDriverContext *context, const int m
          goto prime_err;
      }
 
-     *nvFd2 = memFd2;
      *drmFd = prime_handle.fd;
      return true;
 
@@ -786,14 +803,10 @@ gem_err:
      }
 
 err:
-     if (memFd2 >= 0) {
-         close(memFd2);
-     }
-
      return false;
 }
 
-bool alloc_buffer(NVDriverContext *context, const uint32_t totalSize, const NVDriverImage images[], int *nvFd, int *nvFd2, int *drmFd) {
+bool alloc_buffer(NVDriverContext *context, const uint32_t totalSize, const NVDriverImage images[], int *nvFd, int *drmFd) {
      int memFd = -1;
      bool ret = alloc_memory(context, totalSize, &memFd);
      if (!ret) {
@@ -807,16 +820,15 @@ bool alloc_buffer(NVDriverContext *context, const uint32_t totalSize, const NVDr
      LOG_DEBUG("alloc_buffer: totalSize=%u importSize=%u pitchInBlocks=%u log2GobsPerBlockY=%u",
                totalSize, imageSizeInBytes, pitchInBlocks, images[0].log2GobsPerBlockY);
 
-     int memFd2 = -1, primeFd = -1;
+     int primeFd = -1;
      if (!import_and_export_buffer(context, memFd, imageSizeInBytes, pitchInBlocks,
                                    images[0].log2GobsPerBlockX, images[0].log2GobsPerBlockY,
-                                   images[0].log2GobsPerBlockZ, &memFd2, &primeFd)) {
+                                   images[0].log2GobsPerBlockZ, &primeFd)) {
          close(memFd);
          return false;
      }
 
      *nvFd = memFd;
-     *nvFd2 = memFd2;
      *drmFd = primeFd;
      return true;
 }
@@ -856,10 +868,9 @@ bool alloc_buffer(NVDriverContext *context, const uint32_t totalSize, const NVDr
      //TODO find the proper page size
      imageSizeInBytes = ROUND_UP(imageSizeInBytes, 65536);
 
-     int memFd2 = -1, primeFd = -1;
+     int primeFd = -1;
      if (!import_and_export_buffer(context, memFd, imageSizeInBytes, pitchInBlocks,
-                                   log2GobsPerBlockX, log2GobsPerBlockY, log2GobsPerBlockZ,
-                                   &memFd2, &primeFd)) {
+                                   log2GobsPerBlockX, log2GobsPerBlockY, log2GobsPerBlockZ, &primeFd)) {
          close(memFd);
          return false;
      }
@@ -867,7 +878,6 @@ bool alloc_buffer(NVDriverContext *context, const uint32_t totalSize, const NVDr
      image->width = width;
      image->height = height;
      image->nvFd = memFd;
-     image->nvFd2 = memFd2; //not sure why we can't close this one, we shouldn't need it after importing the image
      image->drmFd = primeFd;
      image->useDmaBufHandle = false;
      image->mods = DRM_FORMAT_MOD_NVIDIA_BLOCK_LINEAR_2D(0, context->sector_layout, context->page_kind_generation, context->generic_page_kind, log2GobsPerBlockY);

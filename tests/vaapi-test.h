@@ -38,10 +38,10 @@ static VADisplay openDisplay(int *fd) {
     VA_CHECK(vaInitialize(display, &major, &minor));
     const char *vendor = vaQueryVendorString(display);
     REQUIRE(vendor != NULL);
-    if (strstr(vendor, "NVDEC/NVENC") == NULL) {
+    if (strstr(vendor, "VA-API NVDEC") == NULL) {
         VA_CHECK(vaTerminate(display));
         close(*fd);
-        fprintf(stderr, "test requires the NVIDIA NVDEC/NVENC VA-API driver\n");
+        fprintf(stderr, "test requires the NVIDIA VA-API driver\n");
         exit(77);
     }
     return display;
