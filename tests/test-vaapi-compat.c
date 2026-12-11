@@ -188,7 +188,7 @@ static void testStagingCopy(void) {
 }
 
 static void testEncodeOptIn(void) {
-    const char *values[] = {"", "0", "false", "true", "yes", "01", "1 "};
+    static const char *const values[] = {"", "0", "false", "true", "yes", "01", "1 "};
     REQUIRE(unsetenv("NVD_ENABLE_NVENC") == 0);
     REQUIRE(!nvEncodeRequested());
     for (unsigned i = 0; i < ARRAY_SIZE(values); i++) {

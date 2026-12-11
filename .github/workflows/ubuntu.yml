@@ -8,6 +8,7 @@ jobs:
       matrix:
         compiler: [clang-15, gcc]
         os: [ubuntu-22.04]
+        buildtype: [debug, debugoptimized]
     runs-on: ${{ matrix.os }}
     env:
       CC: ${{ matrix.compiler }}
@@ -27,7 +28,7 @@ jobs:
           libegl-dev \
           meson
     - name: 'Configure'
-      run: meson setup ./builddir --prefix=/usr -D werror=true
+      run: meson setup ./builddir --prefix=/usr --buildtype=${{ matrix.buildtype }} -D werror=true
     - name: 'Build'
       run: meson compile -C ./builddir
     - name: 'Test'
