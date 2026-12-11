@@ -3,21 +3,31 @@
 #include "vabackend.h"
 #include "backend-common.h"
 #include "kernels.h"
+#include "encode.h"
+#include "surface-import.h"
+#include "driver-private.h"
 
 #include <assert.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <malloc.h>
+#include <errno.h>
+#include <ctype.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <sys/param.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 
 #include <va/va_backend.h>
+#include <va/va_backend_vpp.h>
 #include <va/va_drmcommon.h>
-#include <va/va_vpp.h>
+#include <va/va_enc_h264.h>
+#include <va/va_enc_hevc.h>
+#include <va/va_enc_av1.h>
 
 #include <drm_fourcc.h>
 
@@ -27,6 +37,22 @@
 #include <dlfcn.h>
 
 #include <time.h>
+
+#ifndef CUDA_ARRAY3D_SURFACE_LDST
+// nvEncodeAPI.h documents this flag for CUDAARRAY input, but the slim
+// ffnvcodec dynlink headers used here do not always define it.
+#define CUDA_ARRAY3D_SURFACE_LDST 0x02u
+#endif
+
+#ifndef VA_FOURCC_NV16
+#define VA_FOURCC_NV16 0x3631564e
+#endif
+
+#ifndef VA_FOURCC_P210
+#define VA_FOURCC_P210 0x30313250
+#endif
+
+#define VA_ENC_PACKED_HEADER_MISC_MASK_VALUE 0x80000000u
 
 #ifndef __has_builtin
 #define __has_builtin(x) 0
@@ -70,12 +96,53 @@ pid_t nv_gettid(void)
 #endif
 }
 
+unsigned long long nv_getmonotonic_us(void)
+{
+    struct timespec tp;
+    clock_gettime(CLOCK_MONOTONIC, &tp);
+    return ((unsigned long long)tp.tv_sec * 1000000ull) +
+           ((unsigned long long)tp.tv_nsec / 1000ull);
+}
+
+static int nvDefaultDecodeSurfaceCount(void)
+{
+    const char *env = getenv("NVD_DECODE_SURFACE_COUNT");
+    if (env != NULL && env[0] != '\0') {
+        char *end = NULL;
+        long value = strtol(env, &end, 10);
+        if (end != env && value > 0 && value <= 32) {
+            return (int) value;
+        }
+    }
+
+    /*
+     * Chromium may create a VA decode context before it has the final render
+     * target list, then grow its frame pool afterwards.  Recent WebCodecs paths
+     * commonly allocate 17 frames, so a 16-surface default makes the 17th
+     * vaBeginPicture fail with VA_STATUS_ERROR_MAX_NUM_EXCEEDED.
+     */
+    return 32;
+}
+
 static pthread_mutex_t concurrency_mutex = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t instances;
 static uint32_t max_instances;
-
+static pthread_mutex_t cuda_init_backoff_mutex = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t cuda_init_retry_not_before_ns;
+static uint64_t cuda_init_backoff_last_log_ns;
+static bool cuda_init_backoff_force_hard;
+static pthread_mutex_t cuda_init_recovery_mutex = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t cuda_init_recovery_last_attempt_ns;
+static uint64_t vaImageCreateCount;
+static uint64_t vaImageDestroyCount;
+static uint64_t vaImageLiveBytes;
+static uint64_t vaImagePeakBytes;
 static CudaFunctions *cu;
 static CuvidFunctions *cv;
+// These function tables are copied into each NVDriver and read without the
+// loader mutex. Keep them alive for the lifetime of the shared object so a
+// concurrent VA teardown cannot invalidate another driver's pointers.
+static pthread_mutex_t global_codec_loader_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 extern const NVCodec __start_nvd_codecs[];
 extern const NVCodec __stop_nvd_codecs[];
@@ -84,20 +151,10 @@ static FILE *LOG_OUTPUT;
 static FILE *STATS_OUTPUT;
 static bool LOG_DEBUG_ENABLED;
 static bool SINGLE_BUFFER_FORCED;
+static const char *LOG_SIGNATURE = "NVD_DRIVER_TRACE";
 
-// Destination for the statistics dump: the dedicated stats log if one was opened
-// (NVD_STATS_LOG), otherwise the regular log stream. Used by the stats subsystem.
-FILE *nvStatsOutput(void) {
-    return STATS_OUTPUT != NULL ? STATS_OUTPUT : LOG_OUTPUT;
-}
-
-// Fallback byte ceiling for the detached backing-image cache when the GPU's
-// total VRAM cannot be queried. When it can, the default scales with the
-// device instead: totalVram/64 (~1.6%), clamped to [64 MiB, 512 MiB]. The
-// image-count limit below is the primary bound (it matches the cache's
-// purpose: keep the last N frames alive across a stream switch, whatever
-// their resolution); the byte ceiling is a safety net so those N frames
-// can't pin an outsized share of a small card's VRAM.
+// Fallback byte ceiling for the detached backing-image cache when total VRAM
+// cannot be queried. The dynamically selected value is clamped to this range.
 static const uint64_t DEFAULT_MAX_DETACHED_BACKING_IMAGE_BYTES = 128ULL * 1024ULL * 1024ULL;
 // How many 5s windows destroyContext() waits for a resolve thread to exit. The
 // thread drains its queue before exiting, so one window can be too short on a
@@ -108,27 +165,104 @@ static const uint64_t MIN_DYNAMIC_DETACHED_BACKING_IMAGE_BYTES = 64ULL * 1024ULL
 static const uint64_t MAX_DYNAMIC_DETACHED_BACKING_IMAGE_BYTES = 512ULL * 1024ULL * 1024ULL;
 static const uint32_t DEFAULT_MAX_DETACHED_BACKING_IMAGES = 16;
 
+FILE *nvStatsOutput(void) {
+    return STATS_OUTPUT != NULL ? STATS_OUTPUT : LOG_OUTPUT;
+}
+
 static int gpu = -1;
 static enum {
     EGL, DIRECT
 } backend = DIRECT;
 
+void* getObjectPtr(NVDriver *drv, ObjectType type, VAGenericID id);
+static VAStatus nvSyncSurface(VADriverContextP ctx, VASurfaceID render_target);
+static void releaseGlobalCodecFunctions(void);
+static bool ensureGlobalCodecFunctionsLoaded(void);
+
+static uint64_t monotonicNowNs(void);
+
+uint64_t counterLoad(const uint64_t *value) {
+    return __atomic_load_n(value, __ATOMIC_RELAXED);
+}
+
+uint64_t counterAdd(uint64_t *value, uint64_t delta) {
+    return __atomic_add_fetch(value, delta, __ATOMIC_RELAXED);
+}
+
+uint64_t counterSub(uint64_t *value, uint64_t delta) {
+    return __atomic_sub_fetch(value, delta, __ATOMIC_RELAXED);
+}
+
+void counterUpdatePeak(uint64_t *peak, uint64_t candidate) {
+    uint64_t current = counterLoad(peak);
+    while (candidate > current) {
+        if (__atomic_compare_exchange_n(
+                peak,
+                &current,
+                candidate,
+                false,
+                __ATOMIC_RELAXED,
+                __ATOMIC_RELAXED)) {
+            break;
+        }
+    }
+}
+
+static void noteVaImageCreate(size_t bytes, VAImageID imageId) {
+    (void)imageId;
+    (void)counterAdd(&vaImageCreateCount, 1);
+    const uint64_t liveBytes = counterAdd(&vaImageLiveBytes, bytes);
+    counterUpdatePeak(&vaImagePeakBytes, liveBytes);
+}
+
+static void noteVaImageDestroy(size_t bytes, VAImageID imageId) {
+    (void)imageId;
+    (void)counterAdd(&vaImageDestroyCount, 1);
+    const uint64_t liveBytes = counterLoad(&vaImageLiveBytes);
+    if (bytes <= liveBytes) {
+        (void) counterSub(&vaImageLiveBytes, bytes);
+    } else {
+        __atomic_store_n(&vaImageLiveBytes, 0, __ATOMIC_RELAXED);
+    }
+}
+
+static void resetProcessTransientState(void);
+
+static bool trackedCudaInitResourcesIdle(void) {
+    const uint64_t vaCreate = counterLoad(&vaImageCreateCount);
+    const uint64_t vaDestroy = counterLoad(&vaImageDestroyCount);
+
+    return vaCreate == vaDestroy &&
+           counterLoad(&vaImageLiveBytes) == 0 &&
+           nvEncodeResourcesIdle() &&
+           directResourcesIdle();
+}
+
 const NVFormatInfo formatsInfo[] =
 {
     [NV_FORMAT_NONE] = {0},
     [NV_FORMAT_NV12] = {1, 2, DRM_FORMAT_NV12,     false, false, {{1, DRM_FORMAT_R8,       {0,0}}, {2, DRM_FORMAT_RG88,   {1,1}}},                            {VA_FOURCC_NV12, VA_LSB_FIRST,   12, 0,0,0,0,0}},
+#if NVENCAPI_MAJOR_VERSION >= 13
+    [NV_FORMAT_NV16] = {1, 2, DRM_FORMAT_NV16,     false, false, {{1, DRM_FORMAT_R8,       {0,0}}, {2, DRM_FORMAT_RG88,   {1,0}}},                            {VA_FOURCC_NV16, VA_LSB_FIRST,   16, 0,0,0,0,0}},
+#endif
     [NV_FORMAT_P010] = {2, 2, DRM_FORMAT_P010,     true,  false, {{1, DRM_FORMAT_R16,      {0,0}}, {2, DRM_FORMAT_RG1616, {1,1}}},                            {VA_FOURCC_P010, VA_LSB_FIRST,   24, 0,0,0,0,0}},
+#if NVENCAPI_MAJOR_VERSION >= 13
+    [NV_FORMAT_P210] = {2, 2, DRM_FORMAT_P210,     true,  false, {{1, DRM_FORMAT_R16,      {0,0}}, {2, DRM_FORMAT_RG1616, {1,0}}},                            {VA_FOURCC_P210, VA_LSB_FIRST,   32, 0,0,0,0,0}},
+#endif
     [NV_FORMAT_P012] = {2, 2, DRM_FORMAT_P012,     true,  false, {{1, DRM_FORMAT_R16,      {0,0}}, {2, DRM_FORMAT_RG1616, {1,1}}},                            {VA_FOURCC_P012, VA_LSB_FIRST,   24, 0,0,0,0,0}},
     [NV_FORMAT_P016] = {2, 2, DRM_FORMAT_P016,     true,  false, {{1, DRM_FORMAT_R16,      {0,0}}, {2, DRM_FORMAT_RG1616, {1,1}}},                            {VA_FOURCC_P016, VA_LSB_FIRST,   24, 0,0,0,0,0}},
+    [NV_FORMAT_ARGB] = {1, 1, DRM_FORMAT_ARGB8888, false, false, {{4, DRM_FORMAT_ARGB8888, {0,0}}},                                                      {VA_FOURCC_ARGB, VA_LSB_FIRST,   32, 32, 0x00ff0000, 0x0000ff00, 0x000000ff, 0xff000000}},
     [NV_FORMAT_444P] = {1, 3, DRM_FORMAT_YUV444,   false, true,  {{1, DRM_FORMAT_R8,       {0,0}}, {1, DRM_FORMAT_R8,     {0,0}}, {1, DRM_FORMAT_R8, {0,0}}}, {VA_FOURCC_444P, VA_LSB_FIRST,   24, 0,0,0,0,0}},
 #if VA_CHECK_VERSION(1, 20, 0)
     [NV_FORMAT_Q416] = {2, 3, DRM_FORMAT_INVALID,  true,  true,  {{1, DRM_FORMAT_R16,      {0,0}}, {1, DRM_FORMAT_R16,    {0,0}}, {1, DRM_FORMAT_R16,{0,0}}}, {VA_FOURCC_Q416, VA_LSB_FIRST,   48, 0,0,0,0,0}},
 #endif
-    [NV_FORMAT_ARGB] = {1, 1, VA_FOURCC_ARGB,      false, false, {{4, DRM_FORMAT_ARGB8888, {0,0}}},                            {VA_FOURCC_ARGB, VA_LSB_FIRST,   32, 0,0,0,0,0}},
 };
 
 static NVFormat nvFormatFromVaFormat(uint32_t fourcc) {
     for (uint32_t i = NV_FORMAT_NONE + 1; i < ARRAY_SIZE(formatsInfo); i++) {
+        if (formatsInfo[i].numPlanes == 0) {
+            continue;
+        }
         if (formatsInfo[i].vaFormat.fourcc == fourcc) {
             return i;
         }
@@ -175,7 +309,7 @@ static void cacheBackingImageFdStat(BackingImage *img, int index) {
     }
 }
 
-static bool backingImageFdMatchesStat(const BackingImage *img, const struct stat *fdStat, int index) {
+bool backingImageFdMatchesStat(const BackingImage *img, const struct stat *fdStat, int index) {
     return img->fds[index] >= 0 &&
            img->st_dev[index] == fdStat->st_dev &&
            img->st_ino[index] == fdStat->st_ino;
@@ -223,6 +357,48 @@ static BackingImage *retainBackingImageByFd(NVDriver *drv, int fd, NVFormat form
     pthread_mutex_unlock(&drv->imagesMutex);
 
     return ret;
+}
+
+static NVFormat nvFormatFromSurface(const NVSurface *surface) {
+    if (surface == NULL) {
+        return NV_FORMAT_NONE;
+    }
+
+    if (surface->rtFormat == VA_RT_FORMAT_RGB32) {
+        return NV_FORMAT_ARGB;
+    }
+
+    switch (surface->format) {
+    case cudaVideoSurfaceFormat_NV12:
+        return NV_FORMAT_NV12;
+#if NVENCAPI_MAJOR_VERSION >= 13
+    case cudaVideoSurfaceFormat_NV16:
+        return NV_FORMAT_NV16;
+    case cudaVideoSurfaceFormat_P216:
+        return NV_FORMAT_P210;
+#endif
+    case cudaVideoSurfaceFormat_P016:
+        if (surface->chromaFormat == cudaVideoChromaFormat_422) {
+            return NV_FORMAT_P210;
+        }
+        if (surface->bitDepth <= 10) {
+            return NV_FORMAT_P010;
+        }
+        if (surface->bitDepth <= 12) {
+            return NV_FORMAT_P012;
+        }
+        return NV_FORMAT_P016;
+    case cudaVideoSurfaceFormat_YUV444:
+        return NV_FORMAT_444P;
+    case cudaVideoSurfaceFormat_YUV444_16Bit:
+#if VA_CHECK_VERSION(1, 20, 0)
+        return NV_FORMAT_Q416;
+#else
+        return NV_FORMAT_NONE;
+#endif
+    default:
+        return NV_FORMAT_NONE;
+    }
 }
 
 __attribute__ ((constructor))
@@ -294,34 +470,15 @@ static void init() {
     }
 #endif
 
-    //initialise the CUDA and NVDEC functions
-    int ret = cuda_load_functions(&cu, NULL);
-    if (ret != 0) {
-        cu = NULL;
-        LOG("Failed to load CUDA functions");
+    if (!ensureGlobalCodecFunctionsLoaded()) {
         return;
     }
-    ret = cuvid_load_functions(&cv, NULL);
-    if (ret != 0) {
-        cv = NULL;
-        LOG("Failed to load NVDEC functions");
-        return;
-    }
-
-    //Not really much we can do here to abort the loading of the library
-    CHECK_CUDA_RESULT(cu->cuInit(0));
 }
 
 __attribute__ ((destructor))
 static void cleanup() {
-    if (cv != NULL) {
-        cuvid_free_functions(&cv);
-    }
-    if (cu != NULL) {
-        cuda_free_functions(&cu);
-    }
+    releaseGlobalCodecFunctions();
 }
-
 
 #ifndef __has_attribute
 #define __has_attribute(x) 0
@@ -345,7 +502,19 @@ void logger(const char *filename, const char *function, int line, const char *ms
     struct timespec tp;
     clock_gettime(CLOCK_MONOTONIC, &tp);
 
-    fprintf(LOG_OUTPUT, "%10ld.%09ld [%d-%d] %s:%4d %24s %s\n", (long)tp.tv_sec, tp.tv_nsec, getpid(), nv_gettid(), filename, line, function, formattedMessage);
+    fprintf(
+        LOG_OUTPUT,
+        "[%s] %10ld.%09ld [%d-%d] %s:%4d %24s %s\n",
+        LOG_SIGNATURE,
+        (long)tp.tv_sec,
+        tp.tv_nsec,
+        getpid(),
+        nv_gettid(),
+        filename,
+        line,
+        function,
+        formattedMessage
+    );
     fflush(LOG_OUTPUT);
 }
 
@@ -428,6 +597,303 @@ bool checkCudaErrors(CUresult err, const char *file, const char *function, const
     return false;
 }
 
+static uint64_t monotonicNowNs(void) {
+    struct timespec tp;
+    clock_gettime(CLOCK_MONOTONIC, &tp);
+    return ((uint64_t) tp.tv_sec * 1000000000ull) + (uint64_t) tp.tv_nsec;
+}
+
+static bool isCudaFatalContextInitError(CUresult err) {
+    return err == (CUresult) 719 || err == (CUresult) 999;
+}
+
+static void noteCudaInitBackoff(uint64_t backoffNs, const char *reason, CUresult err) {
+    const uint64_t nowNs = monotonicNowNs();
+    const uint64_t candidateRetryNs = nowNs + backoffNs;
+    bool shouldLog = false;
+    const bool forceHard = isCudaFatalContextInitError(err);
+
+    pthread_mutex_lock(&cuda_init_backoff_mutex);
+    if (candidateRetryNs > cuda_init_retry_not_before_ns) {
+        cuda_init_retry_not_before_ns = candidateRetryNs;
+    }
+    if (forceHard) {
+        cuda_init_backoff_force_hard = true;
+    }
+    if (nowNs - cuda_init_backoff_last_log_ns > 500000000ull) {
+        cuda_init_backoff_last_log_ns = nowNs;
+        shouldLog = true;
+    }
+    pthread_mutex_unlock(&cuda_init_backoff_mutex);
+
+    if (shouldLog) {
+        LOG(
+            "CUDA init backoff armed reason=%s err=%d backoff_ms=%llu",
+            reason,
+            (int) err,
+            (unsigned long long) (backoffNs / 1000000ull)
+        );
+    }
+}
+
+static bool cudaInitBackoffActive(uint64_t *remainingNs) {
+    const uint64_t nowNs = monotonicNowNs();
+    bool active = false;
+    uint64_t remaining = 0;
+
+    pthread_mutex_lock(&cuda_init_backoff_mutex);
+    if (nowNs < cuda_init_retry_not_before_ns) {
+        active = true;
+        remaining = cuda_init_retry_not_before_ns - nowNs;
+    } else {
+        cuda_init_retry_not_before_ns = 0;
+        cuda_init_backoff_force_hard = false;
+    }
+    pthread_mutex_unlock(&cuda_init_backoff_mutex);
+
+    if (remainingNs != NULL) {
+        *remainingNs = remaining;
+    }
+
+    return active;
+}
+
+static bool cudaInitBackoffForced(void) {
+    return __atomic_load_n(&cuda_init_backoff_force_hard, __ATOMIC_RELAXED);
+}
+
+static bool isCudaOutOfMemory(CUresult err) {
+    return err == (CUresult) 2;
+}
+
+static bool tryCudaInitRecoveryReset(NVDriver *drv, CUresult err, const char *reason) {
+    const uint64_t nowNs = monotonicNowNs();
+    CUresult resetResult;
+
+    if (!isCudaFatalContextInitError(err)) {
+        return false;
+    }
+    if (drv == NULL || drv->cu == NULL || drv->cu->cuDevicePrimaryCtxReset == NULL) {
+        return false;
+    }
+    if (!trackedCudaInitResourcesIdle()) {
+        LOG(
+            "Skipping CUDA init recovery reset reason=%s err=%d because tracked resources are still live",
+            reason,
+            (int) err
+        );
+        return false;
+    }
+
+    pthread_mutex_lock(&cuda_init_recovery_mutex);
+    if (nowNs - cuda_init_recovery_last_attempt_ns < 500000000ull) {
+        pthread_mutex_unlock(&cuda_init_recovery_mutex);
+        LOG(
+            "Skipping CUDA init recovery reset reason=%s err=%d because reset retry window is active",
+            reason,
+            (int) err
+        );
+        return false;
+    }
+    cuda_init_recovery_last_attempt_ns = nowNs;
+    pthread_mutex_unlock(&cuda_init_recovery_mutex);
+
+    LOG(
+        "Attempting CUDA primary context reset reason=%s err=%d gpu_id=%d",
+        reason,
+        (int) err,
+        drv->cudaGpuId
+    );
+
+    resetResult = drv->cu->cuDevicePrimaryCtxReset(drv->cudaGpuId);
+    if (CHECK_CUDA_RESULT(resetResult)) {
+        LOG(
+            "CUDA primary context reset failed reason=%s err=%d gpu_id=%d",
+            reason,
+            (int) err,
+            drv->cudaGpuId
+        );
+        noteCudaInitBackoff(300000000ull, "cuDevicePrimaryCtxReset", resetResult);
+        return false;
+    }
+
+    LOG(
+        "CUDA primary context reset succeeded reason=%s err=%d gpu_id=%d",
+        reason,
+        (int) err,
+        drv->cudaGpuId
+    );
+    return true;
+}
+
+static bool retainPrimaryCudaContext(NVDriver *drv, const char *reason) {
+    drv->cudaContext = NULL;
+    CUresult retainResult =
+        drv->cu->cuDevicePrimaryCtxRetain(&drv->cudaContext, drv->cudaGpuId);
+    if (CHECK_CUDA_RESULT(retainResult)) {
+        drv->cudaContext = NULL;
+        noteCudaInitBackoff(
+            isCudaOutOfMemory(retainResult) ? 2000000000ull : 300000000ull,
+            reason,
+            retainResult
+        );
+        if (tryCudaInitRecoveryReset(drv, retainResult, reason)) {
+            retainResult = drv->cu->cuDevicePrimaryCtxRetain(&drv->cudaContext, drv->cudaGpuId);
+            if (retainResult == CUDA_SUCCESS) {
+                drv->usesPrimaryCudaContext = true;
+                __atomic_store_n(&cuda_init_backoff_force_hard, false, __ATOMIC_RELAXED);
+                LOG(
+                    "Using CUDA primary context after reset (gpu_id=%d reason=%s)",
+                    drv->cudaGpuId,
+                    reason
+                );
+                return true;
+            }
+            CHECK_CUDA_RESULT(retainResult);
+            drv->cudaContext = NULL;
+            noteCudaInitBackoff(
+                isCudaOutOfMemory(retainResult) ? 2000000000ull : 300000000ull,
+                "cuDevicePrimaryCtxRetain_after_reset",
+                retainResult
+            );
+        }
+        LOG("Unable to retain CUDA primary context (reason=%s)", reason);
+        return false;
+    }
+
+    drv->usesPrimaryCudaContext = true;
+    __atomic_store_n(&cuda_init_backoff_force_hard, false, __ATOMIC_RELAXED);
+    LOG("Using CUDA primary context (gpu_id=%d reason=%s)", drv->cudaGpuId, reason);
+    return true;
+}
+
+static bool initCudaContext(NVDriver *drv) {
+    if (!drv->enableNvenc) {
+        return !CHECK_CUDA_RESULT(drv->cu->cuCtxCreate(
+            &drv->cudaContext, CU_CTX_SCHED_BLOCKING_SYNC, drv->cudaGpuId));
+    }
+    const bool preferPrimaryContext = isTruthyEnv(getenv("NVD_USE_PRIMARY_CUDA_CONTEXT"));
+    drv->usesPrimaryCudaContext = false;
+
+    if (preferPrimaryContext) {
+        if (retainPrimaryCudaContext(drv, "NVD_USE_PRIMARY_CUDA_CONTEXT")) {
+            return true;
+        }
+        LOG("Primary context requested but unavailable; falling back to cuCtxCreate");
+    }
+
+    drv->cudaContext = NULL;
+    CUresult createResult =
+        drv->cu->cuCtxCreate(
+            &drv->cudaContext,
+            CU_CTX_SCHED_BLOCKING_SYNC,
+            drv->cudaGpuId
+        );
+    if (createResult == CUDA_SUCCESS) {
+        __atomic_store_n(&cuda_init_backoff_force_hard, false, __ATOMIC_RELAXED);
+        return true;
+    }
+    CHECK_CUDA_RESULT(createResult);
+    noteCudaInitBackoff(
+        isCudaOutOfMemory(createResult) ? 2000000000ull : 300000000ull,
+        "cuCtxCreate",
+        createResult
+    );
+    if (drv->cudaContext != NULL) {
+        LOG("cuCtxCreate returned error but left a non-null context; destroying partial context");
+        CHECK_CUDA_RESULT(drv->cu->cuCtxDestroy(drv->cudaContext));
+        drv->cudaContext = NULL;
+    }
+
+    if (tryCudaInitRecoveryReset(drv, createResult, "cuCtxCreate")) {
+        createResult =
+            drv->cu->cuCtxCreate(
+                &drv->cudaContext,
+                CU_CTX_SCHED_BLOCKING_SYNC,
+                drv->cudaGpuId
+            );
+        if (createResult == CUDA_SUCCESS) {
+            __atomic_store_n(&cuda_init_backoff_force_hard, false, __ATOMIC_RELAXED);
+            LOG("cuCtxCreate succeeded after CUDA primary context reset (gpu_id=%d)", drv->cudaGpuId);
+            return true;
+        }
+        CHECK_CUDA_RESULT(createResult);
+        noteCudaInitBackoff(
+            isCudaOutOfMemory(createResult) ? 2000000000ull : 300000000ull,
+            "cuCtxCreate_after_reset",
+            createResult
+        );
+        if (drv->cudaContext != NULL) {
+            LOG("cuCtxCreate after reset returned error but left a non-null context; destroying partial context");
+            CHECK_CUDA_RESULT(drv->cu->cuCtxDestroy(drv->cudaContext));
+            drv->cudaContext = NULL;
+        }
+    }
+
+    if (preferPrimaryContext) {
+        return false;
+    }
+
+    LOG("cuCtxCreate failed for gpu_id=%d; trying CUDA primary context fallback", drv->cudaGpuId);
+    return retainPrimaryCudaContext(drv, "cuCtxCreate_failed");
+}
+
+bool recycleCudaContextAfterLastSession(NVDriver *drv, const char *reason) {
+    if (drv == NULL || drv->cu == NULL) {
+        return false;
+    }
+    if (!isTruthyEnv(getenv("NVD_EXPERIMENTAL_RECYCLE_CUDA_ON_LAST_SESSION_DESTROY"))) {
+        return false;
+    }
+    if (!directResourcesIdle()) {
+        LOG(
+            "Skipping CUDA recycle after last session reason=%s because tracked resources are still live",
+            reason != NULL ? reason : "(null)"
+        );
+        return false;
+    }
+
+    LOG(
+        "Recycling CUDA context after last session reason=%s uses_primary=%d ctx=%p",
+        reason != NULL ? reason : "(null)",
+        drv->usesPrimaryCudaContext ? 1 : 0,
+        drv->cudaContext
+    );
+
+    if (drv->cudaContext != NULL) {
+        if (drv->usesPrimaryCudaContext) {
+            if (drv->cu->cuDevicePrimaryCtxReset == NULL) {
+                LOG("Skipping CUDA recycle after last session because cuDevicePrimaryCtxReset is unavailable");
+                return false;
+            }
+            if (CHECK_CUDA_RESULT(drv->cu->cuDevicePrimaryCtxReset(drv->cudaGpuId))) {
+                LOG("CUDA recycle after last session failed during primary context reset");
+                return false;
+            }
+        } else {
+            if (CHECK_CUDA_RESULT(drv->cu->cuCtxDestroy(drv->cudaContext))) {
+                LOG("CUDA recycle after last session failed during cuCtxDestroy");
+                return false;
+            }
+        }
+    }
+
+    drv->cudaContext = NULL;
+    drv->usesPrimaryCudaContext = false;
+
+    if (!initCudaContext(drv)) {
+        LOG("CUDA recycle after last session failed to reinitialize context");
+        return false;
+    }
+
+    LOG(
+        "CUDA recycle after last session succeeded uses_primary=%d ctx=%p",
+        drv->usesPrimaryCudaContext ? 1 : 0,
+        drv->cudaContext
+    );
+    return true;
+}
+
 void appendBuffer(AppendableBuffer *ab, const void *buf, uint64_t size) {
   if (ab->buf == NULL) {
       ab->allocated = size*2;
@@ -446,7 +912,7 @@ void appendBuffer(AppendableBuffer *ab, const void *buf, uint64_t size) {
   ab->size += size;
 }
 
-static void freeBuffer(AppendableBuffer *ab) {
+void freeBuffer(AppendableBuffer *ab) {
   if (ab->buf != NULL) {
       free(ab->buf);
       ab->buf = NULL;
@@ -455,7 +921,7 @@ static void freeBuffer(AppendableBuffer *ab) {
   }
 }
 
-static Object allocateObject(NVDriver *drv, ObjectType type, size_t allocatePtrSize) {
+Object allocateObject(NVDriver *drv, ObjectType type, size_t allocatePtrSize) {
     Object newObj = (Object) calloc(1, sizeof(struct Object_t));
 
     newObj->type = type;
@@ -487,7 +953,7 @@ static Object getObject(NVDriver *drv, ObjectType type, VAGenericID id) {
     return ret;
 }
 
-static void* getObjectPtr(NVDriver *drv, ObjectType type, VAGenericID id) {
+void* getObjectPtr(NVDriver *drv, ObjectType type, VAGenericID id) {
     if (id != VA_INVALID_ID) {
         Object o = getObject(drv, type, id);
         if (o != NULL) {
@@ -543,7 +1009,7 @@ static void finishContextSurfacesLocked(NVDriver *drv, VAContextID context) {
     END_FOR_EACH
 }
 
-static void deleteObject(NVDriver *drv, VAGenericID id) {
+void deleteObject(NVDriver *drv, VAGenericID id) {
     if (id == VA_INVALID_ID) {
         return;
     }
@@ -561,7 +1027,108 @@ static void deleteObject(NVDriver *drv, VAGenericID id) {
     pthread_mutex_unlock(&drv->objectCreationMutex);
 }
 
-static bool destroyContext(NVContext *nvCtx) {
+static void destroyBufferObject(NVBuffer *buf) {
+    if (buf == NULL) {
+        return;
+    }
+
+    if (buf->ptr != NULL) {
+        free(buf->ptr);
+        buf->ptr = NULL;
+    }
+
+    if (buf->codedData != NULL) {
+        free(buf->codedData);
+        buf->codedData = NULL;
+    }
+}
+
+static void destroyImageObject(NVDriver *drv, VAGenericID imageId, NVImage *img) {
+    if (img == NULL) {
+        return;
+    }
+
+    Object imageBufferObj = getObjectByPtr(drv, OBJECT_TYPE_BUFFER, img->imageBuffer);
+    if (imageBufferObj != NULL) {
+        const size_t imageBufferSize = img->imageBuffer != NULL ? img->imageBuffer->size : 0;
+        noteVaImageDestroy(imageBufferSize, imageId);
+        destroyBufferObject((NVBuffer *) imageBufferObj->obj);
+        deleteObject(drv, imageBufferObj->id);
+    }
+}
+
+static __attribute__((unused)) void destroySurfaceObject(NVDriver *drv, VAGenericID surfaceId, NVSurface *surface) {
+    if (surface == NULL) {
+        return;
+    }
+
+    LOG(
+        "deleteAllObjects destroying surface %d (%p) context_id=%u size=%ux%u rt_format=0x%x resolving=%d decode_failed=%d",
+        surface->pictureIdx,
+        surface,
+        surface->contextId,
+        surface->width,
+        surface->height,
+        surface->rtFormat,
+        surface->resolving,
+        surface->decodeFailed
+    );
+    drv->backend->detachBackingImageFromSurface(drv, surface);
+    deleteObject(drv, surfaceId);
+}
+
+static bool isDecodeProfileSupportedByDriver(const NVDriver *drv, VAProfile profile) {
+    for (int i = 0; i < drv->decodeProfileCount; i++) {
+        if (drv->decodeProfiles[i] == profile) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool isVideoProcEntrypoint(VAEntrypoint entrypoint) {
+    return entrypoint == VAEntrypointVideoProc;
+}
+
+static uint32_t getVideoProcRtFormatMask(NVDriver *drv) {
+    uint32_t mask = VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_RGB32;
+
+    if (!drv->enableNvenc) {
+        return mask | (drv->supports16BitSurface ? VA_RT_FORMAT_YUV420_10 : 0);
+    }
+
+#if NVENCAPI_MAJOR_VERSION >= 13
+    mask |= VA_RT_FORMAT_YUV422;
+#endif
+
+    if (drv->supports16BitSurface) {
+        mask |= VA_RT_FORMAT_YUV420_10 | VA_RT_FORMAT_YUV420_12;
+#if NVENCAPI_MAJOR_VERSION >= 13
+        mask |= VA_RT_FORMAT_YUV422_10 | VA_RT_FORMAT_YUV422_12;
+#endif
+    }
+
+    if (drv->supports444Surface) {
+        mask |= VA_RT_FORMAT_YUV444;
+        if (drv->supports16BitSurface) {
+            mask |= VA_RT_FORMAT_YUV444_10 | VA_RT_FORMAT_YUV444_12;
+        }
+    }
+
+    return mask;
+}
+
+static bool destroyContext(NVDriver *drv, NVContext *nvCtx) {
+    if (isEncodeEntrypoint(nvCtx->entrypoint)) {
+        return nvEncodeDestroyContext(nvCtx);
+    }
+
+    const bool needsCudaContext = !isVideoProcEntrypoint(nvCtx->entrypoint);
+    if (needsCudaContext) {
+        CHECK_CUDA_RESULT_RETURN(cu->cuCtxPushCurrent(drv->cudaContext), false);
+    }
+
     // Join on whether the resolve thread was actually started, not on decoder !=
     // NULL: a decode context whose decoder was destroyed and failed to recreate
     // (recreateDecoderForSurface) leaves decoder == NULL with the resolve thread
@@ -616,6 +1183,10 @@ static bool destroyContext(NVContext *nvCtx) {
     // condition variable per decode context.
     pthread_cond_destroy(&nvCtx->videoProcCondition);
 
+    if (needsCudaContext) {
+        CHECK_CUDA_RESULT_RETURN(cu->cuCtxPopCurrent(NULL), false);
+    }
+
     return true;
 }
 
@@ -661,6 +1232,27 @@ static void endDecodeCall(NVDriver *drv, NVContext *nvCtx) {
     pthread_mutex_unlock(&drv->objectCreationMutex);
 }
 
+static void destroyObjectPayload(NVDriver *drv, Object o) {
+    if (o == NULL) {
+        return;
+    }
+
+    switch (o->type) {
+        case OBJECT_TYPE_BUFFER:
+            destroyBufferObject((NVBuffer *) o->obj);
+            break;
+        case OBJECT_TYPE_IMAGE:
+            destroyImageObject(drv, o->id, (NVImage *) o->obj);
+            break;
+        case OBJECT_TYPE_SURFACE:
+            // Backing images were already released by destroyAllBackingImage().
+            break;
+        case OBJECT_TYPE_CONTEXT:
+        case OBJECT_TYPE_CONFIG:
+            break;
+    }
+}
+
 static bool deleteAllObjects(NVDriver *drv) {
     pthread_mutex_lock(&drv->objectCreationMutex);
     ARRAY_FOR_EACH(Object, o, &drv->objects)
@@ -670,7 +1262,7 @@ static bool deleteAllObjects(NVDriver *drv) {
             if (nvCtx->entrypoint != VAEntrypointVideoProc) {
                 finishDecodeCalls(drv, nvCtx);
             }
-            if (!destroyContext(nvCtx)) {
+            if (!destroyContext(drv, nvCtx)) {
                 pthread_mutex_unlock(&drv->objectCreationMutex);
                 return false;
             }
@@ -685,6 +1277,7 @@ static bool deleteAllObjects(NVDriver *drv) {
     drv->backend->destroyAllBackingImage(drv);
     while (drv->objects.size > 0) {
         Object o = get_element_at(&drv->objects, 0);
+        destroyObjectPayload(drv, o);
         deleteObject(drv, o->id);
     }
     pthread_mutex_unlock(&drv->objectCreationMutex);
@@ -792,6 +1385,88 @@ static cudaVideoCodec vaToCuCodec(VAProfile profile) {
     return cudaVideoCodec_NONE;
 }
 
+static void resetProcessTransientState(void) {
+    nvEncodeResetTransientState();
+
+    pthread_mutex_lock(&cuda_init_backoff_mutex);
+    cuda_init_retry_not_before_ns = 0;
+    cuda_init_backoff_last_log_ns = 0;
+    cuda_init_backoff_force_hard = false;
+    pthread_mutex_unlock(&cuda_init_backoff_mutex);
+
+    pthread_mutex_lock(&cuda_init_recovery_mutex);
+    cuda_init_recovery_last_attempt_ns = 0;
+    pthread_mutex_unlock(&cuda_init_recovery_mutex);
+
+    __atomic_store_n(&vaImageCreateCount, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&vaImageDestroyCount, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&vaImageLiveBytes, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&vaImagePeakBytes, 0, __ATOMIC_RELAXED);
+
+    eglResetProcessTransientState();
+}
+
+static void releaseGlobalCodecFunctionsLocked(void) {
+    nvEncodeUnload();
+    if (cv != NULL) {
+        cuvid_free_functions(&cv);
+        cv = NULL;
+    }
+    if (cu != NULL) {
+        cuda_free_functions(&cu);
+        cu = NULL;
+    }
+}
+
+static void releaseGlobalCodecFunctions(void) {
+    pthread_mutex_lock(&global_codec_loader_mutex);
+    releaseGlobalCodecFunctionsLocked();
+    pthread_mutex_unlock(&global_codec_loader_mutex);
+}
+
+static bool ensureGlobalCodecFunctionsLoaded(void) {
+    pthread_mutex_lock(&global_codec_loader_mutex);
+
+    if (cu != NULL && cv != NULL) {
+        pthread_mutex_unlock(&global_codec_loader_mutex);
+        return true;
+    }
+
+    if (cu != NULL || cv != NULL) {
+        LOG("Releasing partially loaded global codec function tables before reload");
+        releaseGlobalCodecFunctionsLocked();
+    }
+
+    int ret = cuda_load_functions(&cu, NULL);
+    if (ret != 0) {
+        cu = NULL;
+        LOG("Failed to load CUDA functions");
+        pthread_mutex_unlock(&global_codec_loader_mutex);
+        return false;
+    }
+
+    ret = cuvid_load_functions(&cv, NULL);
+    if (ret != 0) {
+        cv = NULL;
+        LOG("Failed to load NVDEC functions");
+        releaseGlobalCodecFunctionsLocked();
+        pthread_mutex_unlock(&global_codec_loader_mutex);
+        return false;
+    }
+
+    CUresult cuInitRet = cu->cuInit(0);
+    if (cuInitRet != CUDA_SUCCESS) {
+        LOG("cuInit failed while loading global codec function tables: %d", cuInitRet);
+        releaseGlobalCodecFunctionsLocked();
+        pthread_mutex_unlock(&global_codec_loader_mutex);
+        return false;
+    }
+
+    LOG("Global decode functions ready (cu=%p cv=%p)", cu, cv);
+    pthread_mutex_unlock(&global_codec_loader_mutex);
+    return true;
+}
+
 static bool doesGPUSupportCodec(cudaVideoCodec codec, int bitDepth, cudaVideoChromaFormat chromaFormat, uint32_t *width, uint32_t *height)
 {
     CUVIDDECODECAPS videoDecodeCaps = {
@@ -846,6 +1521,19 @@ static void* resolveSurfaces(void *param) {
             ctx->surfaceQueueReadIdx = 0;
         }
         pthread_mutex_unlock(&ctx->resolveMutex);
+        LOG(
+            "[DECODE][RT] dequeued surface=%p pictureIdx=%d read_idx=%zu write_idx=%zu decode_failed=%d",
+            (void*)surface,
+            surface != NULL ? surface->pictureIdx : -1,
+            ctx->surfaceQueueReadIdx,
+            ctx->surfaceQueueWriteIdx,
+            surface != NULL ? surface->decodeFailed : 1
+        );
+
+        if (surface == NULL) {
+            LOG("[DECODE][RT] dequeued NULL surface, skipping");
+            continue;
+        }
 
         CUdeviceptr deviceMemory = (CUdeviceptr) NULL;
         unsigned int pitch = 0;
@@ -857,20 +1545,54 @@ static void* resolveSurfaces(void *param) {
             .second_field = surface->secondField
         };
 
-        //LOG("Mapping surface %d", surface->pictureIdx);
-        if (surface->decodeFailed || CHECK_CUDA_RESULT(cv->cuvidMapVideoFrame(ctx->decoder, surface->pictureIdx, &deviceMemory, &pitch, &procParams))) {
-            setSurfaceResolving(surface, false);
+        const unsigned long long mapStartUs = nv_getmonotonic_us();
+        CUresult mapResult = CUDA_SUCCESS;
+        if (!surface->decodeFailed) {
+            mapResult = cv->cuvidMapVideoFrame(
+                ctx->decoder, surface->pictureIdx, &deviceMemory, &pitch, &procParams);
+        }
+
+        if (surface->decodeFailed || mapResult != CUDA_SUCCESS) {
+            if (mapResult != CUDA_SUCCESS) {
+                CHECK_CUDA_RESULT(mapResult);
+            }
+            LOG(
+                "[DECODE][RT] map failed pictureIdx=%d decode_failed=%d cuerr=%d elapsed_us=%llu",
+                surface->pictureIdx,
+                surface->decodeFailed,
+                mapResult,
+                nv_getmonotonic_us() - mapStartUs
+            );
+            pthread_mutex_lock(&surface->mutex);
+            surface->resolving = 0;
+            pthread_cond_signal(&surface->cond);
+            pthread_mutex_unlock(&surface->mutex);
             continue;
         }
-        //LOG("Mapped surface %d to %p (%d)", surface->pictureIdx, (void*)deviceMemory, pitch);
+        LOG(
+            "[DECODE][RT] map success pictureIdx=%d device_ptr=%p pitch=%u elapsed_us=%llu",
+            surface->pictureIdx,
+            (void*)deviceMemory,
+            pitch,
+            nv_getmonotonic_us() - mapStartUs
+        );
 
         //update cuarray
-        nvStatsIncrement(drv, NV_STAT_RESOLVE_FRAMES);
-        drv->backend->exportCudaPtr(drv, deviceMemory, surface, pitch);
-        //LOG("Surface %d exported", surface->pictureIdx);
+        const bool exportOk = drv->backend->exportCudaPtr(drv, deviceMemory, surface, pitch);
+        LOG(
+            "[DECODE][RT] exportCudaPtr result=%d pictureIdx=%d",
+            exportOk,
+            surface->pictureIdx
+        );
         //unmap frame
 
-        CHECK_CUDA_RESULT(cv->cuvidUnmapVideoFrame(ctx->decoder, deviceMemory));
+        CUresult unmapResult = cv->cuvidUnmapVideoFrame(ctx->decoder, deviceMemory);
+        if (unmapResult != CUDA_SUCCESS) {
+            CHECK_CUDA_RESULT(unmapResult);
+            LOG("[DECODE][RT] unmap failed pictureIdx=%d cuerr=%d", surface->pictureIdx, unmapResult);
+        } else {
+            LOG("[DECODE][RT] unmap success pictureIdx=%d", surface->pictureIdx);
+        }
     }
 out:
     // Clear resolving flag on any surfaces still in the queue so that
@@ -895,10 +1617,14 @@ out:
             LOG("cuvidDestroyDecoder failed: %d", result);
         }
     }
+
+    // resolve thread owns one pushed CUDA context for its lifetime.
+    // Pop it on thread exit to avoid leaking context references.
+    CHECK_CUDA_RESULT(cu->cuCtxPopCurrent(NULL));
+
     LOG("[RT] Resolve thread for %p exiting", ctx);
     return NULL;
 }
-
 
 static VAStatus nvQueryConfigProfiles(
         VADriverContextP ctx,
@@ -1017,9 +1743,90 @@ static VAStatus nvQueryConfigProfiles2(
     }
 #endif
 
+    // Preserve the profiles confirmed by NVDEC before adding profiles that
+    // may only be supported by NVENC. The public profile list is the union of
+    // both capabilities, while entrypoint queries must keep them distinct.
+    int decodeProfiles = 0;
+    for (int i = 0; i < profiles; i++) {
+        if (vaToCuCodec(profile_list[i]) != cudaVideoCodec_NONE) {
+            profile_list[decodeProfiles++] = profile_list[i];
+        }
+    }
+    profiles = decodeProfiles;
+    drv->decodeProfileCount = profiles;
+    memcpy(drv->decodeProfiles, profile_list, (size_t) profiles * sizeof(*profile_list));
+
+    if (drv->supportsEncodeH264) {
+        bool haveBaseline = false;
+        bool haveMain = false;
+        bool haveHigh = false;
+        bool haveHigh10 = false;
+        for (int i = 0; i < profiles; i++) {
+            haveBaseline |= profile_list[i] == VAProfileH264ConstrainedBaseline;
+            haveMain |= profile_list[i] == VAProfileH264Main;
+            haveHigh |= profile_list[i] == VAProfileH264High;
+            haveHigh10 |= profile_list[i] == NV_VA_PROFILE_H264_HIGH10;
+        }
+        if (!haveBaseline) {
+            profile_list[profiles++] = VAProfileH264ConstrainedBaseline;
+        }
+        if (!haveMain) {
+            profile_list[profiles++] = VAProfileH264Main;
+        }
+        if (!haveHigh) {
+            profile_list[profiles++] = VAProfileH264High;
+        }
+        if (drv->supportsEncodeH26410Bit && !haveHigh10) {
+            profile_list[profiles++] = NV_VA_PROFILE_H264_HIGH10;
+        }
+    }
+    if (drv->supportsEncodeHEVC) {
+        bool haveMain = false;
+        bool haveMain10 = false;
+        bool haveMain422_10 = false;
+        bool haveMain444 = false;
+        bool haveMain444_10 = false;
+        for (int i = 0; i < profiles; i++) {
+            haveMain |= profile_list[i] == VAProfileHEVCMain;
+            haveMain10 |= profile_list[i] == VAProfileHEVCMain10;
+            haveMain422_10 |= profile_list[i] == VAProfileHEVCMain422_10;
+            haveMain444 |= profile_list[i] == VAProfileHEVCMain444;
+            haveMain444_10 |= profile_list[i] == VAProfileHEVCMain444_10;
+        }
+        if (!haveMain) {
+            profile_list[profiles++] = VAProfileHEVCMain;
+        }
+        if (drv->supportsEncodeHEVC10Bit && !haveMain10) {
+            profile_list[profiles++] = VAProfileHEVCMain10;
+        }
+        if (drv->supportsEncodeHEVC10Bit && drv->supportsEncodeHEVC422 && !haveMain422_10) {
+            profile_list[profiles++] = VAProfileHEVCMain422_10;
+        }
+        if (drv->supportsEncodeHEVC444 && !haveMain444) {
+            profile_list[profiles++] = VAProfileHEVCMain444;
+        }
+        if (drv->supportsEncodeHEVC444 && drv->supportsEncodeHEVC10Bit && !haveMain444_10) {
+            profile_list[profiles++] = VAProfileHEVCMain444_10;
+        }
+    }
+    if (drv->supportsEncodeAV1) {
+        bool haveProfile0 = false;
+        for (int i = 0; i < profiles; i++) {
+            haveProfile0 |= profile_list[i] == VAProfileAV1Profile0;
+        }
+        if (!haveProfile0) {
+            profile_list[profiles++] = VAProfileAV1Profile0;
+        }
+    }
+
+    profile_list[profiles++] = VAProfileNone;
+
     //now filter out the codecs we don't support
     for (int i = 0; i < profiles; i++) {
-        if (vaToCuCodec(profile_list[i]) == cudaVideoCodec_NONE) {
+        bool supportedByDecode = isDecodeProfileSupportedByDriver(drv, profile_list[i]);
+        bool supportedByEncode = isEncodeProfileSupportedByDriver(drv, profile_list[i]);
+        bool supportedByVpp = profile_list[i] == VAProfileNone;
+        if (!supportedByDecode && !supportedByEncode && !supportedByVpp) {
             for (int x = i; x < profiles-1; x++) {
                 profile_list[x] = profile_list[x+1];
             }
@@ -1027,8 +1834,6 @@ static VAStatus nvQueryConfigProfiles2(
             i--;
         }
     }
-
-    profile_list[profiles++] = VAProfileNone;
 
     *num_profiles = profiles;
 
@@ -1044,14 +1849,29 @@ static VAStatus nvQueryConfigEntrypoints(
         int *num_entrypoints			/* out */
     )
 {
+    NVDriver *drv = (NVDriver*) ctx->pDriverData;
+    int count = 0;
+
+    *num_entrypoints = 0;
     if (profile == VAProfileNone) {
         entrypoint_list[0] = VAEntrypointVideoProc;
         *num_entrypoints = 1;
         return VA_STATUS_SUCCESS;
     }
 
-    entrypoint_list[0] = VAEntrypointVLD;
-    *num_entrypoints = 1;
+    if (isDecodeProfileSupportedByDriver(drv, profile)) {
+        entrypoint_list[count++] = VAEntrypointVLD;
+    }
+
+    if (isEncodeProfileSupportedByDriver(drv, profile)) {
+        entrypoint_list[count++] = VAEntrypointEncSlice;
+    }
+
+    if (count == 0) {
+        return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+    }
+
+    *num_entrypoints = count;
 
     return VA_STATUS_SUCCESS;
 }
@@ -1064,30 +1884,38 @@ static VAStatus nvGetConfigAttributes(
         int num_attribs
     )
 {
-    if (entrypoint == VAEntrypointVideoProc && profile == VAProfileNone) {
-        NVDriver *drv = (NVDriver*) ctx->pDriverData;
+    NVDriver *drv = (NVDriver*) ctx->pDriverData;
+
+    if (isVideoProcEntrypoint(entrypoint)) {
+        if (profile != VAProfileNone) {
+            return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+        }
+
         for (int i = 0; i < num_attribs; i++) {
-            if (attrib_list[i].type == VAConfigAttribRTFormat) {
-                attrib_list[i].value = VA_RT_FORMAT_YUV420 | VA_RT_FORMAT_RGB32;
-                if (drv->supports16BitSurface) {
-                    attrib_list[i].value |= VA_RT_FORMAT_YUV420_10;
-                }
-            } else {
-                LOG("unhandled vpp config attribute: %d", attrib_list[i].type);
+            switch (attrib_list[i].type) {
+            case VAConfigAttribRTFormat:
+                attrib_list[i].value = getVideoProcRtFormatMask(drv);
+                break;
+            case VAConfigAttribMaxPictureWidth:
+            case VAConfigAttribMaxPictureHeight:
+                attrib_list[i].value = 16384;
+                break;
+            default:
+                attrib_list[i].value = VA_ATTRIB_NOT_SUPPORTED;
+                break;
             }
         }
+
         return VA_STATUS_SUCCESS;
     }
 
-    if (entrypoint != VAEntrypointVLD) {
-        return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
+    if (isEncodeEntrypoint(entrypoint)) {
+        return nvEncodeGetConfigAttributes(drv, profile, attrib_list, num_attribs);
     }
 
-    NVDriver *drv = (NVDriver*) ctx->pDriverData;
-    if (vaToCuCodec(profile) == cudaVideoCodec_NONE) {
+    if (entrypoint != VAEntrypointVLD || !isDecodeProfileSupportedByDriver(drv, profile)) {
         return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
     }
-    //LOG("Got here with profile: %d == %d", profile, vaToCuCodec(profile));
 
     for (int i = 0; i < num_attribs; i++)
     {
@@ -1138,7 +1966,7 @@ static VAStatus nvGetConfigAttributes(
         }
         else
         {
-            LOG("unhandled config attribute: %d", attrib_list[i].type);
+            attrib_list[i].value = VA_ATTRIB_NOT_SUPPORTED;
         }
     }
 
@@ -1155,24 +1983,128 @@ static VAStatus nvCreateConfig(
     )
 {
     NVDriver *drv = (NVDriver*) ctx->pDriverData;
-    //LOG("got profile: %d with %d attributes", profile, num_attribs);
-    cudaVideoCodec cudaCodec = vaToCuCodec(profile);
 
-    if (entrypoint == VAEntrypointVideoProc && profile == VAProfileNone) {
+    if (isVideoProcEntrypoint(entrypoint)) {
+        if (profile != VAProfileNone) {
+            LOG("VideoProc requires VAProfileNone, got: %d", profile);
+            return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+        }
+
+        uint32_t selectedRtFormat = VA_RT_FORMAT_YUV420;
+        const uint32_t supportedRtMask = getVideoProcRtFormatMask(drv);
+        for (int i = 0; i < num_attribs; i++) {
+            if (attrib_list[i].type != VAConfigAttribRTFormat) {
+                continue;
+            }
+            const uint32_t requestedMask = attrib_list[i].value & supportedRtMask;
+            if (requestedMask == 0) {
+                return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+            }
+            if (requestedMask & VA_RT_FORMAT_YUV420) {
+                selectedRtFormat = VA_RT_FORMAT_YUV420;
+#if NVENCAPI_MAJOR_VERSION >= 13
+            } else if (requestedMask & VA_RT_FORMAT_YUV422) {
+                selectedRtFormat = VA_RT_FORMAT_YUV422;
+#endif
+            } else if (requestedMask & VA_RT_FORMAT_YUV444) {
+                selectedRtFormat = VA_RT_FORMAT_YUV444;
+            } else if (requestedMask & VA_RT_FORMAT_YUV420_10) {
+                selectedRtFormat = VA_RT_FORMAT_YUV420_10;
+            } else if (requestedMask & VA_RT_FORMAT_YUV420_12) {
+                selectedRtFormat = VA_RT_FORMAT_YUV420_12;
+#if NVENCAPI_MAJOR_VERSION >= 13
+            } else if (requestedMask & VA_RT_FORMAT_YUV422_10) {
+                selectedRtFormat = VA_RT_FORMAT_YUV422_10;
+            } else if (requestedMask & VA_RT_FORMAT_YUV422_12) {
+                selectedRtFormat = VA_RT_FORMAT_YUV422_12;
+#endif
+            } else if (requestedMask & VA_RT_FORMAT_YUV444_10) {
+                selectedRtFormat = VA_RT_FORMAT_YUV444_10;
+            } else if (requestedMask & VA_RT_FORMAT_YUV444_12) {
+                selectedRtFormat = VA_RT_FORMAT_YUV444_12;
+            } else if (requestedMask & VA_RT_FORMAT_RGB32) {
+                selectedRtFormat = VA_RT_FORMAT_RGB32;
+            }
+            break;
+        }
+
         Object obj = allocateObject(drv, OBJECT_TYPE_CONFIG, sizeof(NVConfig));
         NVConfig *cfg = (NVConfig*) obj->obj;
         cfg->profile = profile;
         cfg->entrypoint = entrypoint;
         cfg->cudaCodec = cudaVideoCodec_NONE;
-        cfg->chromaFormat = cudaVideoChromaFormat_420;
-        cfg->surfaceFormat = cudaVideoSurfaceFormat_NV12;
-        cfg->bitDepth = 8;
+        cfg->rateControl = 0;
+
+        switch (selectedRtFormat) {
+        case VA_RT_FORMAT_YUV420:
+            cfg->surfaceFormat = cudaVideoSurfaceFormat_NV12;
+            cfg->chromaFormat = cudaVideoChromaFormat_420;
+            cfg->bitDepth = 8;
+            break;
+#if NVENCAPI_MAJOR_VERSION >= 13
+        case VA_RT_FORMAT_YUV422:
+            cfg->surfaceFormat = cudaVideoSurfaceFormat_NV16;
+            cfg->chromaFormat = cudaVideoChromaFormat_422;
+            cfg->bitDepth = 8;
+            break;
+#endif
+        case VA_RT_FORMAT_YUV420_10:
+            cfg->surfaceFormat = cudaVideoSurfaceFormat_P016;
+            cfg->chromaFormat = cudaVideoChromaFormat_420;
+            cfg->bitDepth = 10;
+            break;
+        case VA_RT_FORMAT_YUV420_12:
+            cfg->surfaceFormat = cudaVideoSurfaceFormat_P016;
+            cfg->chromaFormat = cudaVideoChromaFormat_420;
+            cfg->bitDepth = 12;
+            break;
+#if NVENCAPI_MAJOR_VERSION >= 13
+        case VA_RT_FORMAT_YUV422_10:
+            cfg->surfaceFormat = cudaVideoSurfaceFormat_P216;
+            cfg->chromaFormat = cudaVideoChromaFormat_422;
+            cfg->bitDepth = 10;
+            break;
+        case VA_RT_FORMAT_YUV422_12:
+            cfg->surfaceFormat = cudaVideoSurfaceFormat_P216;
+            cfg->chromaFormat = cudaVideoChromaFormat_422;
+            cfg->bitDepth = 12;
+            break;
+#endif
+        case VA_RT_FORMAT_YUV444:
+            cfg->surfaceFormat = cudaVideoSurfaceFormat_YUV444;
+            cfg->chromaFormat = cudaVideoChromaFormat_444;
+            cfg->bitDepth = 8;
+            break;
+        case VA_RT_FORMAT_YUV444_10:
+            cfg->surfaceFormat = cudaVideoSurfaceFormat_YUV444_16Bit;
+            cfg->chromaFormat = cudaVideoChromaFormat_444;
+            cfg->bitDepth = 10;
+            break;
+        case VA_RT_FORMAT_YUV444_12:
+            cfg->surfaceFormat = cudaVideoSurfaceFormat_YUV444_16Bit;
+            cfg->chromaFormat = cudaVideoChromaFormat_444;
+            cfg->bitDepth = 12;
+            break;
+        case VA_RT_FORMAT_RGB32:
+            cfg->surfaceFormat = cudaVideoSurfaceFormat_YUV444;
+            cfg->chromaFormat = cudaVideoChromaFormat_444;
+            cfg->bitDepth = 8;
+            break;
+        default:
+            deleteObject(drv, obj->id);
+            return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+        }
+
         *config_id = obj->id;
         return VA_STATUS_SUCCESS;
     }
 
-    if (cudaCodec == cudaVideoCodec_NONE) {
-        //we don't support this yet
+    if (isEncodeEntrypoint(entrypoint)) {
+        return nvEncodeCreateConfig(drv, profile, entrypoint, attrib_list, num_attribs, config_id);
+    }
+
+    cudaVideoCodec cudaCodec = vaToCuCodec(profile);
+    if (cudaCodec == cudaVideoCodec_NONE || !isDecodeProfileSupportedByDriver(drv, profile)) {
         LOG("Profile not supported: %d", profile);
         return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
     }
@@ -1196,6 +2128,7 @@ static VAStatus nvCreateConfig(
     cfg->chromaFormat = cudaVideoChromaFormat_420;
     cfg->surfaceFormat = cudaVideoSurfaceFormat_NV12;
     cfg->bitDepth = 8;
+    cfg->rateControl = 0;
     uint32_t rtFormat = 0;
     for (int i = 0; i < num_attribs; i++) {
         if (attrib_list[i].type == VAConfigAttribRTFormat) {
@@ -1349,6 +2282,25 @@ static VAStatus nvQueryConfigAttributes(
     *profile = cfg->profile;
     *entrypoint = cfg->entrypoint;
     int i = 0;
+
+    if (isVideoProcEntrypoint(cfg->entrypoint)) {
+        attrib_list[i].value = getVideoProcRtFormatMask(drv);
+        attrib_list[i].type = VAConfigAttribRTFormat;
+        i++;
+        attrib_list[i].value = 16384;
+        attrib_list[i].type = VAConfigAttribMaxPictureWidth;
+        i++;
+        attrib_list[i].value = 16384;
+        attrib_list[i].type = VAConfigAttribMaxPictureHeight;
+        i++;
+        *num_attribs = i;
+        return VA_STATUS_SUCCESS;
+    }
+
+    if (isEncodeEntrypoint(cfg->entrypoint)) {
+        return nvEncodeQueryConfigAttributes(drv, cfg, attrib_list, num_attribs);
+    }
+
     attrib_list[i].value = VA_RT_FORMAT_YUV420;
     attrib_list[i].type = VAConfigAttribRTFormat;
     switch (cfg->profile) {
@@ -1411,7 +2363,7 @@ static void initImportedSurface(ImportedSurface *imported) {
     }
 }
 
-static void parseSurfaceImportAttributes(VASurfaceAttrib *attribList, unsigned int numAttribs, ImportedSurface *imported) {
+static __attribute__((unused)) void parseSurfaceImportAttributes(VASurfaceAttrib *attribList, unsigned int numAttribs, ImportedSurface *imported) {
     initImportedSurface(imported);
     void *externalDescriptor = NULL;
 
@@ -1612,7 +2564,7 @@ static bool mapExternalBacking(BackingImage *img) {
     return true;
 }
 
-static BackingImage *createImportedBackingImage(NVDriver *drv, const ImportedSurface *imported, uint32_t width, uint32_t height) {
+static __attribute__((unused)) BackingImage *createImportedBackingImage(NVDriver *drv, const ImportedSurface *imported, uint32_t width, uint32_t height) {
     NVFormat format = nvFormatFromSurfaceFourcc(imported->pixelFormat);
     if (format == NV_FORMAT_NONE || imported->numPlanes == 0 || imported->fds[0] < 0) {
         return NULL;
@@ -1826,6 +2778,10 @@ static VAStatus nvCreateSurfaces2(
         )
 {
     NVDriver *drv = (NVDriver*) ctx->pDriverData;
+    if (drv->enableNvenc) {
+        return nvCreateEncodeSurfaces(ctx, format, width, height, surfaces,
+                                     num_surfaces, attrib_list, num_attribs);
+    }
     ImportedSurface imported;
     parseSurfaceImportAttributes(attrib_list, num_attribs, &imported);
     const bool importSurface = imported.valid;
@@ -1872,7 +2828,7 @@ static VAStatus nvCreateSurfaces2(
         chromaFormat = cudaVideoChromaFormat_444;
         bitdepth = 8;
         break;
-    
+
     default:
         LOG("Unknown format: %X", format);
         return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
@@ -1904,6 +2860,7 @@ static VAStatus nvCreateSurfaces2(
         suf->fourcc = surfaceFourcc != 0 ? (int) surfaceFourcc : (format == VA_RT_FORMAT_RGB32 ? VA_FOURCC_ARGB : 0);
         suf->pictureIdx = -1;
         suf->bitDepth = bitdepth;
+        suf->rtFormat = format;
         suf->contextId = VA_INVALID_ID;
         suf->chromaFormat = chromaFormat;
         pthread_mutex_init(&suf->mutex, NULL);
@@ -1957,7 +2914,6 @@ static VAStatus nvCreateSurfaces(
     return nvCreateSurfaces2(ctx, format, width, height, surfaces, num_surfaces, NULL, 0);
 }
 
-
 static VAStatus nvDestroySurfaces(
         VADriverContextP ctx,
         VASurfaceID *surface_list,
@@ -1965,13 +2921,17 @@ static VAStatus nvDestroySurfaces(
     )
 {
     NVDriver *drv = (NVDriver*) ctx->pDriverData;
+    VAStatus status = VA_STATUS_SUCCESS;
+
+    CHECK_CUDA_RESULT_RETURN(cu->cuCtxPushCurrent(drv->cudaContext), VA_STATUS_ERROR_OPERATION_FAILED);
 
     for (int i = 0; i < num_surfaces; i++) {
         pthread_mutex_lock(&drv->objectCreationMutex);
         NVSurface *surface = (NVSurface*) getObjectPtr(drv, OBJECT_TYPE_SURFACE, surface_list[i]);
         if (surface == NULL || surface->destroying) {
             pthread_mutex_unlock(&drv->objectCreationMutex);
-            return VA_STATUS_ERROR_INVALID_SURFACE;
+            status = VA_STATUS_ERROR_INVALID_SURFACE;
+            break;
         }
 
         // Close the lookup-to-pin window before waiting. A VideoProc context
@@ -2017,7 +2977,9 @@ static VAStatus nvDestroySurfaces(
         deleteObject(drv, surface_list[i]);
     }
 
-    return VA_STATUS_SUCCESS;
+    CHECK_CUDA_RESULT_RETURN(cu->cuCtxPopCurrent(NULL), VA_STATUS_ERROR_OPERATION_FAILED);
+
+    return status;
 }
 
 static VAStatus nvCreateContext(
@@ -2044,12 +3006,16 @@ static VAStatus nvCreateContext(
 
         NVContext *nvCtx = (NVContext*) contextObj->obj;
         nvCtx->drv = drv;
+        nvCtx->contextId = contextObj->id;
         nvCtx->decoder = NULL;
         nvCtx->profile = cfg->profile;
         nvCtx->entrypoint = cfg->entrypoint;
         nvCtx->width = picture_width;
         nvCtx->height = picture_height;
         nvCtx->codec = NULL;
+        nvCtx->resolveThreadStarted = false;
+        nvCtx->vppPipelineSet = false;
+        nvCtx->renderTarget = NULL;
 
         pthread_mutexattr_t attrib;
         pthread_mutexattr_init(&attrib);
@@ -2066,6 +3032,10 @@ static VAStatus nvCreateContext(
     }
 
     LOG("Creating context with %d render targets, at %dx%d", num_render_targets, picture_width, picture_height);
+
+    if (isEncodeEntrypoint(cfg->entrypoint)) {
+        return nvEncodeCreateContext(drv, cfg, picture_width, picture_height, render_targets, num_render_targets, context);
+    }
 
     //find the codec they've selected
     const NVCodec *selectedCodec = NULL;
@@ -2093,8 +3063,8 @@ static VAStatus nvCreateContext(
         cfg->bitDepth = surface->bitDepth;
     }
 
-     // Setting to maximun value if num_render_targets == 0 to prevent picture index overflow as additional surfaces can be created after calling nvCreateContext
-    int surfaceCount = num_render_targets > 0 ? num_render_targets : 32;
+    // Pick a bounded default when the client creates decode surfaces after the context.
+    int surfaceCount = num_render_targets > 0 ? num_render_targets : nvDefaultDecodeSurfaceCount();
 
     if (surfaceCount > 32) {
         LOG("Application requested %d surface(s), limiting to 32. This may cause issues.", surfaceCount);
@@ -2142,9 +3112,13 @@ static VAStatus nvCreateContext(
 
     CHECK_CUDA_RESULT_RETURN(cu->cuCtxPushCurrent(drv->cudaContext), VA_STATUS_ERROR_OPERATION_FAILED);
 
-    CUvideodecoder decoder;
-    CHECK_CUDA_RESULT_RETURN(cv->cuvidCreateDecoder(&decoder, &vdci), VA_STATUS_ERROR_ALLOCATION_FAILED);
-    nvStatsIncrement(drv, NV_STAT_DECODER_CREATES);
+    CUvideodecoder decoder = NULL;
+    if (CHECK_CUDA_RESULT(cv->cuvidCreateDecoder(&decoder, &vdci))) {
+        // Pop the context even when decoder creation fails to avoid
+        // accumulating pushed-context references across retries.
+        CHECK_CUDA_RESULT(cu->cuCtxPopCurrent(NULL));
+        return VA_STATUS_ERROR_ALLOCATION_FAILED;
+    }
 
     CHECK_CUDA_RESULT_RETURN(cu->cuCtxPopCurrent(NULL), VA_STATUS_ERROR_OPERATION_FAILED);
 
@@ -2153,6 +3127,7 @@ static VAStatus nvCreateContext(
 
     NVContext *nvCtx = (NVContext*) contextObj->obj;
     nvCtx->drv = drv;
+    nvCtx->contextId = contextObj->id;
     nvCtx->decoder = decoder;
     nvCtx->profile = cfg->profile;
     nvCtx->entrypoint = cfg->entrypoint;
@@ -2165,7 +3140,7 @@ static VAStatus nvCreateContext(
     nvCtx->decoderBitDepth = cfg->bitDepth;
     nvCtx->surfaceCount = surfaceCount;
     nvCtx->firstKeyframeValid = false;
-    
+
     pthread_mutexattr_t attrib;
     pthread_mutexattr_init(&attrib);
     pthread_mutexattr_settype(&attrib, PTHREAD_MUTEX_RECURSIVE);
@@ -2210,9 +3185,10 @@ static VAStatus nvDestroyContext(
         return VA_STATUS_ERROR_INVALID_CONTEXT;
     }
 
+
     if (nvCtx->entrypoint != VAEntrypointVideoProc) {
         finishDecodeCalls(drv, nvCtx);
-        if (!destroyContext(nvCtx)) {
+        if (!destroyContext(drv, nvCtx)) {
             pthread_mutex_unlock(&drv->objectCreationMutex);
             return VA_STATUS_ERROR_OPERATION_FAILED;
         }
@@ -2232,7 +3208,7 @@ static VAStatus nvDestroyContext(
         return VA_STATUS_ERROR_INVALID_CONTEXT;
     }
     finishVideoProcCalls(drv, nvCtx, context);
-    if (!destroyContext(nvCtx)) {
+    if (!destroyContext(drv, nvCtx)) {
         pthread_mutex_unlock(&drv->objectCreationMutex);
         return VA_STATUS_ERROR_OPERATION_FAILED;
     }
@@ -2353,17 +3329,31 @@ static VAStatus nvCreateBuffer(
     // backwards from the client's pointer to recover the VP8 frame header that
     // lives in front of the slice data, which read unrelated memory and made
     // NVDEC decode every VP8 frame to a single constant image.
-    buf->ptr = memalign(16, buf->size);
     buf->offset = 0;
 
-    if (buf->ptr == NULL) {
-        LOG("Unable to allocate buffer of %zu bytes", buf->size);
-        return VA_STATUS_ERROR_ALLOCATION_FAILED;
-    }
+    if (type == VAEncCodedBufferType) {
+        if (!ensureCodedDataBuffer(buf, buf->size)) {
+            deleteObject(drv, bufferObject->id);
+            return VA_STATUS_ERROR_ALLOCATION_FAILED;
+        }
+        clearCodedBuffer(buf);
+        LOG(
+            "created coded buffer id=%u requestedSize=%zu elements=%u",
+            bufferObject->id,
+            buf->size,
+            buf->elements
+        );
+    } else {
+        buf->ptr = memalign(16, buf->size);
+        if (buf->ptr == NULL) {
+            LOG("Unable to allocate buffer of %zu bytes", buf->size);
+            deleteObject(drv, bufferObject->id);
+            return VA_STATUS_ERROR_ALLOCATION_FAILED;
+        }
 
-    if (data != NULL)
-    {
-        memcpy(buf->ptr, data, buf->size);
+        if (data != NULL) {
+            memcpy(buf->ptr, data, buf->size);
+        }
     }
 
     return VA_STATUS_SUCCESS;
@@ -2391,7 +3381,17 @@ static VAStatus nvMapBuffer(
         return VA_STATUS_ERROR_INVALID_BUFFER;
     }
 
-    *pbuf = buf->ptr;
+    if (buf->bufferType == VAEncCodedBufferType) {
+        *pbuf = &buf->codedSegment;
+        LOG(
+            "mapped coded buffer id=%u size=%u status=0x%x",
+            buf_id,
+            buf->codedSegment.size,
+            buf->codedSegment.status
+        );
+    } else {
+        *pbuf = buf->ptr;
+    }
 
     return VA_STATUS_SUCCESS;
 }
@@ -2418,6 +3418,10 @@ static VAStatus nvDestroyBuffer(
 
     if (buf->ptr != NULL) {
         free(buf->ptr);
+    }
+
+    if (buf->codedData != NULL) {
+        free(buf->codedData);
     }
 
     deleteObject(drv, buffer_id);
@@ -3110,7 +4114,7 @@ fail:
     return false;
 }
 
-static bool copySurfaceBackingImage(NVDriver *drv, NVSurface *src, NVSurface *dst, const VAProcPipelineParameterBuffer *pipeline) {
+static __attribute__((unused)) bool copySurfaceBackingImage(NVDriver *drv, NVSurface *src, NVSurface *dst, const VAProcPipelineParameterBuffer *pipeline) {
     if (src == NULL || dst == NULL || pipeline == NULL) {
         // The destination (render target) was marked resolving in nvBeginPicture;
         // clear it so a later vaSyncSurface doesn't block forever on a blit we
@@ -3272,6 +4276,12 @@ static VAStatus nvBeginPicture(
         endVideoProcCall(drv, nvCtx, false);
         return VA_STATUS_SUCCESS;
     }
+
+    if (isEncodeEntrypoint(nvCtx->entrypoint)) {
+        VAStatus status = nvEncodeBeginPicture(nvCtx, surface, render_target);
+        pthread_mutex_unlock(&drv->objectCreationMutex);
+        return status;
+    }
     if (nvCtx->decodeDestroying || nvCtx->codec == NULL) {
         pthread_mutex_unlock(&drv->objectCreationMutex);
         return VA_STATUS_ERROR_INVALID_CONTEXT;
@@ -3331,6 +4341,84 @@ static VAStatus nvBeginPicture(
     }
 
     endDecodeCall(drv, nvCtx);
+    return VA_STATUS_SUCCESS;
+}
+
+static __attribute__((unused)) VAStatus nvStoreVideoProcPipelineParameters(
+        NVDriver *drv,
+        NVContext *nvCtx,
+        VABufferID *buffers,
+        int num_buffers
+    )
+{
+    if (num_buffers <= 0) {
+        return VA_STATUS_ERROR_INVALID_PARAMETER;
+    }
+
+    for (int i = 0; i < num_buffers; i++) {
+        NVBuffer *buf = (NVBuffer*) getObjectPtr(drv, OBJECT_TYPE_BUFFER, buffers[i]);
+        if (buf == NULL || buf->ptr == NULL) {
+            return VA_STATUS_ERROR_INVALID_BUFFER;
+        }
+        if (buf->bufferType != VAProcPipelineParameterBufferType ||
+            buf->size < sizeof(VAProcPipelineParameterBuffer)) {
+            return VA_STATUS_ERROR_INVALID_BUFFER;
+        }
+        if (nvCtx->vppPipelineSet) {
+            return VA_STATUS_ERROR_UNIMPLEMENTED;
+        }
+
+        const VAProcPipelineParameterBuffer *pipeline =
+            (const VAProcPipelineParameterBuffer *) buf->ptr;
+        if (pipeline->num_filters != 0 ||
+            pipeline->num_forward_references != 0 ||
+            pipeline->num_backward_references != 0 ||
+            pipeline->num_additional_outputs != 0 ||
+            pipeline->rotation_state != VA_ROTATION_NONE ||
+            pipeline->mirror_state != VA_MIRROR_NONE ||
+            pipeline->blend_state != NULL ||
+            pipeline->processing_mode != VAProcDefaultMode ||
+            pipeline->output_hdr_metadata != NULL) {
+            return VA_STATUS_ERROR_UNIMPLEMENTED;
+        }
+
+        memcpy(&nvCtx->vppPipeline, pipeline, sizeof(VAProcPipelineParameterBuffer));
+        nvCtx->vppSurfaceRegionSet = false;
+        nvCtx->vppOutputRegionSet = false;
+        if (pipeline->surface_region != NULL) {
+            nvCtx->vppSurfaceRegion = *pipeline->surface_region;
+            nvCtx->vppPipeline.surface_region = &nvCtx->vppSurfaceRegion;
+            nvCtx->vppSurfaceRegionSet = true;
+        } else {
+            nvCtx->vppPipeline.surface_region = NULL;
+        }
+        if (pipeline->output_region != NULL) {
+            nvCtx->vppOutputRegion = *pipeline->output_region;
+            nvCtx->vppPipeline.output_region = &nvCtx->vppOutputRegion;
+            nvCtx->vppOutputRegionSet = true;
+        } else {
+            nvCtx->vppPipeline.output_region = NULL;
+        }
+
+        LOG(
+            "stored vpp pipeline: src_surface=%u src_rect=%s[%d,%d %ux%u] dst_rect=%s[%d,%d %ux%u] flags=0x%x filter_flags=0x%x",
+            nvCtx->vppPipeline.surface,
+            nvCtx->vppSurfaceRegionSet ? "" : "null",
+            nvCtx->vppSurfaceRegionSet ? nvCtx->vppSurfaceRegion.x : 0,
+            nvCtx->vppSurfaceRegionSet ? nvCtx->vppSurfaceRegion.y : 0,
+            nvCtx->vppSurfaceRegionSet ? nvCtx->vppSurfaceRegion.width : 0,
+            nvCtx->vppSurfaceRegionSet ? nvCtx->vppSurfaceRegion.height : 0,
+            nvCtx->vppOutputRegionSet ? "" : "null",
+            nvCtx->vppOutputRegionSet ? nvCtx->vppOutputRegion.x : 0,
+            nvCtx->vppOutputRegionSet ? nvCtx->vppOutputRegion.y : 0,
+            nvCtx->vppOutputRegionSet ? nvCtx->vppOutputRegion.width : 0,
+            nvCtx->vppOutputRegionSet ? nvCtx->vppOutputRegion.height : 0,
+            nvCtx->vppPipeline.pipeline_flags,
+            nvCtx->vppPipeline.filter_flags
+        );
+        nvCtx->vppPipelineSet = true;
+    }
+
     return VA_STATUS_SUCCESS;
 }
 
@@ -3401,6 +4489,12 @@ static VAStatus nvRenderPicture(
         endVideoProcCall(drv, nvCtx, true);
         return status;
     }
+
+    if (isEncodeEntrypoint(nvCtx->entrypoint)) {
+        VAStatus status = nvEncodeRenderPicture(nvCtx, buffers, num_buffers);
+        pthread_mutex_unlock(&drv->objectCreationMutex);
+        return status;
+    }
     if (nvCtx->decodeDestroying || nvCtx->codec == NULL) {
         pthread_mutex_unlock(&drv->objectCreationMutex);
         return VA_STATUS_ERROR_INVALID_CONTEXT;
@@ -3438,6 +4532,485 @@ static VAStatus nvRenderPicture(
 
     endDecodeCall(drv, nvCtx);
     return VA_STATUS_SUCCESS;
+}
+
+static void scalePlaneNearest(
+        const uint8_t *src,
+        uint32_t srcWidthPixels,
+        uint32_t srcHeightPixels,
+        size_t srcStrideBytes,
+        uint8_t *dst,
+        uint32_t dstWidthPixels,
+        uint32_t dstHeightPixels,
+        size_t dstStrideBytes,
+        uint32_t bytesPerPixel
+    )
+{
+    for (uint32_t y = 0; y < dstHeightPixels; y++) {
+        const uint32_t srcY = (uint32_t) (((uint64_t) y * srcHeightPixels) / dstHeightPixels);
+        const uint8_t *srcRow = src + ((size_t) srcY * srcStrideBytes);
+        uint8_t *dstRow = dst + ((size_t) y * dstStrideBytes);
+        for (uint32_t x = 0; x < dstWidthPixels; x++) {
+            const uint32_t srcX = (uint32_t) (((uint64_t) x * srcWidthPixels) / dstWidthPixels);
+            memcpy(
+                dstRow + ((size_t) x * bytesPerPixel),
+                srcRow + ((size_t) srcX * bytesPerPixel),
+                bytesPerPixel
+            );
+        }
+    }
+}
+
+static uint8_t clampToU8(int value) {
+    if (value < 0) {
+        return 0;
+    }
+    if (value > 255) {
+        return 255;
+    }
+    return (uint8_t) value;
+}
+
+static VAStatus nvConvertNv12ToArgbRegion(
+        const NVSurface *sourceSurface,
+        NVSurface *targetSurface,
+        uint32_t srcX,
+        uint32_t srcY,
+        uint32_t srcWidth,
+        uint32_t srcHeight,
+        uint32_t dstX,
+        uint32_t dstY,
+        uint32_t dstWidth,
+        uint32_t dstHeight
+    )
+{
+    if ((srcX & 1u) != 0 ||
+        (srcY & 1u) != 0 ||
+        (srcWidth & 1u) != 0 ||
+        (srcHeight & 1u) != 0) {
+        return VA_STATUS_ERROR_INVALID_PARAMETER;
+    }
+
+    if (sourceSurface->backingImage == NULL ||
+        targetSurface->backingImage == NULL ||
+        sourceSurface->backingImage->arrays[0] == NULL ||
+        sourceSurface->backingImage->arrays[1] == NULL ||
+        targetSurface->backingImage->arrays[0] == NULL) {
+        return VA_STATUS_ERROR_ALLOCATION_FAILED;
+    }
+
+    const size_t srcYRowBytes = srcWidth;
+    const size_t srcYBytes = srcYRowBytes * srcHeight;
+    const size_t srcUVRowBytes = srcWidth;
+    const uint32_t srcUVHeight = srcHeight >> 1;
+    const size_t srcUVBytes = srcUVRowBytes * srcUVHeight;
+    const size_t dstRowBytes = (size_t) dstWidth * 4u;
+    const size_t dstBytes = dstRowBytes * dstHeight;
+
+    if ((srcHeight > 0 && srcYBytes / srcHeight != srcYRowBytes) ||
+        (srcUVHeight > 0 && srcUVBytes / srcUVHeight != srcUVRowBytes) ||
+        (dstHeight > 0 && dstBytes / dstHeight != dstRowBytes)) {
+        return VA_STATUS_ERROR_ALLOCATION_FAILED;
+    }
+
+    uint8_t *srcYHost = (uint8_t *) malloc(srcYBytes);
+    uint8_t *srcUVHost = (uint8_t *) malloc(srcUVBytes);
+    uint32_t *dstArgbHost = (uint32_t *) malloc(dstBytes);
+    if (srcYHost == NULL || srcUVHost == NULL || dstArgbHost == NULL) {
+        free(srcYHost);
+        free(srcUVHost);
+        free(dstArgbHost);
+        return VA_STATUS_ERROR_ALLOCATION_FAILED;
+    }
+
+    CUDA_MEMCPY2D copyY = {
+        .srcXInBytes = srcX,
+        .srcY = srcY,
+        .srcMemoryType = CU_MEMORYTYPE_ARRAY,
+        .srcArray = sourceSurface->backingImage->arrays[0],
+        .dstXInBytes = 0,
+        .dstY = 0,
+        .dstMemoryType = CU_MEMORYTYPE_HOST,
+        .dstHost = srcYHost,
+        .dstPitch = srcYRowBytes,
+        .WidthInBytes = srcYRowBytes,
+        .Height = srcHeight
+    };
+    if (CHECK_CUDA_RESULT(cu->cuMemcpy2D(&copyY))) {
+        free(srcYHost);
+        free(srcUVHost);
+        free(dstArgbHost);
+        return VA_STATUS_ERROR_OPERATION_FAILED;
+    }
+
+    CUDA_MEMCPY2D copyUV = {
+        .srcXInBytes = srcX,
+        .srcY = srcY >> 1,
+        .srcMemoryType = CU_MEMORYTYPE_ARRAY,
+        .srcArray = sourceSurface->backingImage->arrays[1],
+        .dstXInBytes = 0,
+        .dstY = 0,
+        .dstMemoryType = CU_MEMORYTYPE_HOST,
+        .dstHost = srcUVHost,
+        .dstPitch = srcUVRowBytes,
+        .WidthInBytes = srcUVRowBytes,
+        .Height = srcUVHeight
+    };
+    if (CHECK_CUDA_RESULT(cu->cuMemcpy2D(&copyUV))) {
+        free(srcYHost);
+        free(srcUVHost);
+        free(dstArgbHost);
+        return VA_STATUS_ERROR_OPERATION_FAILED;
+    }
+
+    for (uint32_t y = 0; y < dstHeight; y++) {
+        const uint32_t srcSampleY = (uint32_t) (((uint64_t) y * srcHeight) / dstHeight);
+        const uint8_t *srcYRow = srcYHost + ((size_t) srcSampleY * srcYRowBytes);
+        const uint8_t *srcUVRow = srcUVHost + ((size_t) (srcSampleY >> 1) * srcUVRowBytes);
+        uint32_t *dstRow = dstArgbHost + ((size_t) y * dstWidth);
+
+        for (uint32_t x = 0; x < dstWidth; x++) {
+            const uint32_t srcSampleX = (uint32_t) (((uint64_t) x * srcWidth) / dstWidth);
+            const uint8_t ySample = srcYRow[srcSampleX];
+            const uint32_t uvIndex = srcSampleX & ~1u;
+            const uint8_t uSample = srcUVRow[uvIndex];
+            const uint8_t vSample = srcUVRow[uvIndex + 1];
+
+            const int c = ySample > 16 ? (int) ySample - 16 : 0;
+            const int d = (int) uSample - 128;
+            const int e = (int) vSample - 128;
+            const uint8_t r = clampToU8((298 * c + 409 * e + 128) >> 8);
+            const uint8_t g = clampToU8((298 * c - 100 * d - 208 * e + 128) >> 8);
+            const uint8_t b = clampToU8((298 * c + 516 * d + 128) >> 8);
+
+            dstRow[x] = 0xFF000000u | ((uint32_t) r << 16) | ((uint32_t) g << 8) | (uint32_t) b;
+        }
+    }
+
+    CUDA_MEMCPY2D upload = {
+        .srcXInBytes = 0,
+        .srcY = 0,
+        .srcMemoryType = CU_MEMORYTYPE_HOST,
+        .srcHost = dstArgbHost,
+        .srcPitch = dstRowBytes,
+        .dstXInBytes = dstX * 4u,
+        .dstY = dstY,
+        .dstMemoryType = CU_MEMORYTYPE_ARRAY,
+        .dstArray = targetSurface->backingImage->arrays[0],
+        .WidthInBytes = dstRowBytes,
+        .Height = dstHeight
+    };
+    if (CHECK_CUDA_RESULT(cu->cuMemcpy2D(&upload))) {
+        free(srcYHost);
+        free(srcUVHost);
+        free(dstArgbHost);
+        return VA_STATUS_ERROR_OPERATION_FAILED;
+    }
+
+    free(srcYHost);
+    free(srcUVHost);
+    free(dstArgbHost);
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus nvCopyVideoProcSurfaceRegion(
+        NVDriver *drv,
+        const NVSurface *sourceSurface,
+        NVSurface *targetSurface,
+        const VARectangle *sourceRegion,
+        const VARectangle *targetRegion
+    )
+{
+    if (sourceSurface == NULL || targetSurface == NULL) {
+        return VA_STATUS_ERROR_INVALID_SURFACE;
+    }
+
+    uint32_t srcX = 0;
+    uint32_t srcY = 0;
+    uint32_t srcWidth = sourceSurface->width;
+    uint32_t srcHeight = sourceSurface->height;
+    uint32_t dstX = 0;
+    uint32_t dstY = 0;
+    uint32_t dstWidth = targetSurface->width;
+    uint32_t dstHeight = targetSurface->height;
+
+    if (sourceRegion != NULL) {
+        srcX = (uint32_t) sourceRegion->x;
+        srcY = (uint32_t) sourceRegion->y;
+        srcWidth = sourceRegion->width;
+        srcHeight = sourceRegion->height;
+    }
+    if (targetRegion != NULL) {
+        dstX = (uint32_t) targetRegion->x;
+        dstY = (uint32_t) targetRegion->y;
+        dstWidth = targetRegion->width;
+        dstHeight = targetRegion->height;
+    }
+
+    if (srcWidth == 0 || srcHeight == 0 || dstWidth == 0 || dstHeight == 0) {
+        return VA_STATUS_SUCCESS;
+    }
+    if (((uint64_t) srcX + srcWidth) > sourceSurface->width ||
+        ((uint64_t) srcY + srcHeight) > sourceSurface->height ||
+        ((uint64_t) dstX + dstWidth) > targetSurface->width ||
+        ((uint64_t) dstY + dstHeight) > targetSurface->height) {
+        return VA_STATUS_ERROR_INVALID_PARAMETER;
+    }
+
+    const NVFormat sourceFormat = nvFormatFromSurface(sourceSurface);
+    const NVFormat targetFormat = nvFormatFromSurface(targetSurface);
+    if (sourceFormat == NV_FORMAT_NV12 && targetFormat == NV_FORMAT_ARGB) {
+        LOG(
+            "vpp copy format convert NV12->ARGB src=[%u,%u %ux%u] dst=[%u,%u %ux%u]",
+            srcX,
+            srcY,
+            srcWidth,
+            srcHeight,
+            dstX,
+            dstY,
+            dstWidth,
+            dstHeight
+        );
+        return nvConvertNv12ToArgbRegion(
+            sourceSurface,
+            targetSurface,
+            srcX,
+            srcY,
+            srcWidth,
+            srcHeight,
+            dstX,
+            dstY,
+            dstWidth,
+            dstHeight
+        );
+    }
+    if (sourceFormat == NV_FORMAT_NONE ||
+        targetFormat == NV_FORMAT_NONE ||
+        sourceFormat != targetFormat) {
+        return VA_STATUS_ERROR_UNIMPLEMENTED;
+    }
+
+    const bool scalingRequired = srcWidth != dstWidth || srcHeight != dstHeight;
+    const NVFormatInfo *fmtInfo = &formatsInfo[sourceFormat];
+    for (uint32_t i = 0; i < fmtInfo->numPlanes; i++) {
+        if (sourceSurface->backingImage->arrays[i] == NULL ||
+            targetSurface->backingImage->arrays[i] == NULL) {
+            return VA_STATUS_ERROR_ALLOCATION_FAILED;
+        }
+
+        const NVFormatPlane *plane = &fmtInfo->plane[i];
+        const uint32_t xAlign = 1u << plane->ss.x;
+        const uint32_t yAlign = 1u << plane->ss.y;
+        if ((srcX % xAlign) != 0 ||
+            (srcY % yAlign) != 0 ||
+            (dstX % xAlign) != 0 ||
+            (dstY % yAlign) != 0 ||
+            (srcWidth % xAlign) != 0 ||
+            (srcHeight % yAlign) != 0 ||
+            (dstWidth % xAlign) != 0 ||
+            (dstHeight % yAlign) != 0) {
+            return VA_STATUS_ERROR_INVALID_PARAMETER;
+        }
+
+        const uint32_t bytesPerPixel = fmtInfo->bppc * plane->channelCount;
+        const uint32_t srcPlaneWidthPixels = sourceSurface->width >> plane->ss.x;
+        const uint32_t srcPlaneHeightPixels = sourceSurface->height >> plane->ss.y;
+        const uint32_t dstPlaneWidthPixels = targetSurface->width >> plane->ss.x;
+        const uint32_t dstPlaneHeightPixels = targetSurface->height >> plane->ss.y;
+        const uint32_t srcRegionWidthPixels = srcWidth >> plane->ss.x;
+        const uint32_t srcRegionHeightPixels = srcHeight >> plane->ss.y;
+        const uint32_t dstRegionWidthPixels = dstWidth >> plane->ss.x;
+        const uint32_t dstRegionHeightPixels = dstHeight >> plane->ss.y;
+
+        const uint32_t srcPlaneXBytes = (srcX >> plane->ss.x) * bytesPerPixel;
+        const uint32_t srcPlaneY = srcY >> plane->ss.y;
+        const uint32_t dstPlaneXBytes = (dstX >> plane->ss.x) * bytesPerPixel;
+        const uint32_t dstPlaneY = dstY >> plane->ss.y;
+        const size_t srcRowBytes = (size_t) srcRegionWidthPixels * bytesPerPixel;
+        const size_t dstRowBytes = (size_t) dstRegionWidthPixels * bytesPerPixel;
+
+        if (srcPlaneXBytes + srcRowBytes > ((size_t) srcPlaneWidthPixels * bytesPerPixel) ||
+            srcPlaneY + srcRegionHeightPixels > srcPlaneHeightPixels ||
+            dstPlaneXBytes + dstRowBytes > ((size_t) dstPlaneWidthPixels * bytesPerPixel) ||
+            dstPlaneY + dstRegionHeightPixels > dstPlaneHeightPixels) {
+            return VA_STATUS_ERROR_INVALID_PARAMETER;
+        }
+
+        if (!scalingRequired) {
+            CUDA_MEMCPY2D copy = {
+                .srcXInBytes = srcPlaneXBytes,
+                .srcY = srcPlaneY,
+                .srcMemoryType = CU_MEMORYTYPE_ARRAY,
+                .srcArray = sourceSurface->backingImage->arrays[i],
+                .dstXInBytes = dstPlaneXBytes,
+                .dstY = dstPlaneY,
+                .dstMemoryType = CU_MEMORYTYPE_ARRAY,
+                .dstArray = targetSurface->backingImage->arrays[i],
+                .WidthInBytes = srcRowBytes,
+                .Height = srcRegionHeightPixels
+            };
+            if (CHECK_CUDA_RESULT(cu->cuMemcpy2D(&copy))) {
+                return VA_STATUS_ERROR_OPERATION_FAILED;
+            }
+            continue;
+        }
+
+        const size_t srcBufferSize = srcRowBytes * srcRegionHeightPixels;
+        const size_t dstBufferSize = dstRowBytes * dstRegionHeightPixels;
+        if ((srcRegionHeightPixels > 0 && srcBufferSize / srcRegionHeightPixels != srcRowBytes) ||
+            (dstRegionHeightPixels > 0 && dstBufferSize / dstRegionHeightPixels != dstRowBytes)) {
+            return VA_STATUS_ERROR_ALLOCATION_FAILED;
+        }
+
+        uint8_t *srcHost = (uint8_t *) malloc(srcBufferSize);
+        uint8_t *dstHost = (uint8_t *) malloc(dstBufferSize);
+        if (srcHost == NULL || dstHost == NULL) {
+            free(srcHost);
+            free(dstHost);
+            return VA_STATUS_ERROR_ALLOCATION_FAILED;
+        }
+
+        CUDA_MEMCPY2D download = {
+            .srcXInBytes = srcPlaneXBytes,
+            .srcY = srcPlaneY,
+            .srcMemoryType = CU_MEMORYTYPE_ARRAY,
+            .srcArray = sourceSurface->backingImage->arrays[i],
+            .dstXInBytes = 0,
+            .dstY = 0,
+            .dstMemoryType = CU_MEMORYTYPE_HOST,
+            .dstHost = srcHost,
+            .dstPitch = srcRowBytes,
+            .WidthInBytes = srcRowBytes,
+            .Height = srcRegionHeightPixels
+        };
+        if (CHECK_CUDA_RESULT(cu->cuMemcpy2D(&download))) {
+            free(srcHost);
+            free(dstHost);
+            return VA_STATUS_ERROR_OPERATION_FAILED;
+        }
+
+        scalePlaneNearest(
+            srcHost,
+            srcRegionWidthPixels,
+            srcRegionHeightPixels,
+            srcRowBytes,
+            dstHost,
+            dstRegionWidthPixels,
+            dstRegionHeightPixels,
+            dstRowBytes,
+            bytesPerPixel
+        );
+
+        CUDA_MEMCPY2D upload = {
+            .srcXInBytes = 0,
+            .srcY = 0,
+            .srcMemoryType = CU_MEMORYTYPE_HOST,
+            .srcHost = dstHost,
+            .srcPitch = dstRowBytes,
+            .dstXInBytes = dstPlaneXBytes,
+            .dstY = dstPlaneY,
+            .dstMemoryType = CU_MEMORYTYPE_ARRAY,
+            .dstArray = targetSurface->backingImage->arrays[i],
+            .WidthInBytes = dstRowBytes,
+            .Height = dstRegionHeightPixels
+        };
+        if (CHECK_CUDA_RESULT(cu->cuMemcpy2D(&upload))) {
+            free(srcHost);
+            free(dstHost);
+            return VA_STATUS_ERROR_OPERATION_FAILED;
+        }
+
+        free(srcHost);
+        free(dstHost);
+    }
+
+    return VA_STATUS_SUCCESS;
+}
+
+static __attribute__((unused)) VAStatus nvVideoProcEndPicture(VADriverContextP ctx, NVContext *nvCtx) {
+    NVDriver *drv = (NVDriver*) ctx->pDriverData;
+    NVSurface *targetSurface = nvCtx->renderTarget;
+    if (targetSurface == NULL) {
+        return VA_STATUS_ERROR_INVALID_SURFACE;
+    }
+    if (!nvCtx->vppPipelineSet) {
+        return VA_STATUS_ERROR_INVALID_PARAMETER;
+    }
+
+    VAProcPipelineParameterBuffer *pipeline = &nvCtx->vppPipeline;
+    if (pipeline->surface == VA_INVALID_ID) {
+        return VA_STATUS_ERROR_INVALID_SURFACE;
+    }
+    if (pipeline->num_filters != 0 ||
+        pipeline->num_forward_references != 0 ||
+        pipeline->num_backward_references != 0 ||
+        pipeline->num_additional_outputs != 0 ||
+        pipeline->rotation_state != VA_ROTATION_NONE ||
+        pipeline->mirror_state != VA_MIRROR_NONE ||
+        pipeline->blend_state != NULL ||
+        pipeline->processing_mode != VAProcDefaultMode ||
+        pipeline->output_hdr_metadata != NULL) {
+        return VA_STATUS_ERROR_UNIMPLEMENTED;
+    }
+
+    NVSurface *sourceSurface = (NVSurface*) getObjectPtr(drv, OBJECT_TYPE_SURFACE, pipeline->surface);
+    if (sourceSurface == NULL) {
+        return VA_STATUS_ERROR_INVALID_SURFACE;
+    }
+
+    LOG(
+        "vpp end picture: src_surface=%u dst_surface=%p src_size=%ux%u dst_size=%ux%u src_rect=%s[%d,%d %ux%u] dst_rect=%s[%d,%d %ux%u]",
+        pipeline->surface,
+        (void *) targetSurface,
+        sourceSurface->width,
+        sourceSurface->height,
+        targetSurface->width,
+        targetSurface->height,
+        pipeline->surface_region != NULL ? "" : "null",
+        pipeline->surface_region != NULL ? pipeline->surface_region->x : 0,
+        pipeline->surface_region != NULL ? pipeline->surface_region->y : 0,
+        pipeline->surface_region != NULL ? pipeline->surface_region->width : 0,
+        pipeline->surface_region != NULL ? pipeline->surface_region->height : 0,
+        pipeline->output_region != NULL ? "" : "null",
+        pipeline->output_region != NULL ? pipeline->output_region->x : 0,
+        pipeline->output_region != NULL ? pipeline->output_region->y : 0,
+        pipeline->output_region != NULL ? pipeline->output_region->width : 0,
+        pipeline->output_region != NULL ? pipeline->output_region->height : 0
+    );
+
+    VAStatus syncStatus = nvSyncSurface(ctx, pipeline->surface);
+    if (syncStatus != VA_STATUS_SUCCESS) {
+        return syncStatus;
+    }
+
+    CHECK_CUDA_RESULT_RETURN(cu->cuCtxPushCurrent(drv->cudaContext), VA_STATUS_ERROR_OPERATION_FAILED);
+
+    VAStatus status = VA_STATUS_SUCCESS;
+    if (!drv->backend->realiseSurface(drv, sourceSurface) ||
+        !drv->backend->realiseSurface(drv, targetSurface)) {
+        status = VA_STATUS_ERROR_ALLOCATION_FAILED;
+        goto out;
+    }
+
+    status = nvCopyVideoProcSurfaceRegion(
+        drv,
+        sourceSurface,
+        targetSurface,
+        pipeline->surface_region,
+        pipeline->output_region
+    );
+    if (status == VA_STATUS_SUCCESS) {
+        targetSurface->contextId = nvCtx->contextId;
+        targetSurface->decodeFailed = false;
+    }
+    nvCtx->vppPipelineSet = false;
+
+out:
+    if (CHECK_CUDA_RESULT(cu->cuCtxPopCurrent(NULL))) {
+        status = VA_STATUS_ERROR_OPERATION_FAILED;
+    }
+    LOG("vpp end picture status=%d", status);
+    return status;
 }
 
 /* Whether the decoder's display area differs from the size of the frame that
@@ -3505,11 +5078,24 @@ static VAStatus nvEndPicture(
     pthread_mutex_lock(&drv->objectCreationMutex);
     NVContext *nvCtx = (NVContext*) getObjectPtr(drv, OBJECT_TYPE_CONTEXT, context);
 
-    if (nvCtx != NULL && nvCtx->entrypoint == VAEntrypointVideoProc) {
+    if (nvCtx == NULL) {
+        pthread_mutex_unlock(&drv->objectCreationMutex);
+        return VA_STATUS_ERROR_INVALID_CONTEXT;
+    }
+
+    if (nvCtx->entrypoint == VAEntrypointVideoProc) {
         bool destroying = nvCtx->videoProcDestroying;
         pthread_mutex_unlock(&drv->objectCreationMutex);
         return destroying ? VA_STATUS_ERROR_INVALID_CONTEXT : VA_STATUS_SUCCESS;
     }
+
+    if (isEncodeEntrypoint(nvCtx->entrypoint)) {
+        VAStatus status = nvEncodeEndPicture(ctx, nvCtx);
+        pthread_mutex_unlock(&drv->objectCreationMutex);
+        LOG("encode completed with status=%d", status);
+        return status;
+    }
+
     if (nvCtx == NULL || nvCtx->decodeDestroying || nvCtx->decoder == NULL || nvCtx->codec == NULL) {
         pthread_mutex_unlock(&drv->objectCreationMutex);
         return VA_STATUS_ERROR_INVALID_CONTEXT;
@@ -3525,6 +5111,15 @@ static VAStatus nvEndPicture(
     pthread_mutex_unlock(&drv->objectCreationMutex);
 
     CUVIDPICPARAMS *picParams = &nvCtx->pPicParams;
+    const unsigned long long decodeSubmitStartUs = nv_getmonotonic_us();
+
+    LOG(
+        "[DECODE] EndPicture submit ctx=%u currPicIdx=%d bitstream_size=%llu slice_offsets_size=%llu",
+        context,
+        picParams->CurrPicIdx,
+        (unsigned long long)nvCtx->bitstreamBuffer.size,
+        (unsigned long long)nvCtx->sliceOffsets.size
+    );
 
     if (nvCtx->codec != NULL && nvCtx->codec->prepareDecode != NULL) {
         VAStatus status = nvCtx->codec->prepareDecode(nvCtx);
@@ -3570,7 +5165,19 @@ static VAStatus nvEndPicture(
 
     if (result != CUDA_SUCCESS) {
         LOG("cuvidDecodePicture failed: %d", result);
+        LOG(
+            "[DECODE] cuvidDecodePicture failed currPicIdx=%d cuerr=%d elapsed_us=%llu",
+            picParams->CurrPicIdx,
+            result,
+            nv_getmonotonic_us() - decodeSubmitStartUs
+        );
         status = VA_STATUS_ERROR_DECODING_ERROR;
+    } else {
+        LOG(
+            "[DECODE] cuvidDecodePicture success currPicIdx=%d elapsed_us=%llu",
+            picParams->CurrPicIdx,
+            nv_getmonotonic_us() - decodeSubmitStartUs
+        );
     }
     //LOG("Decoded frame successfully to idx: %d (%p)", picParams->CurrPicIdx, nvCtx->renderTarget);
 
@@ -3597,6 +5204,8 @@ static VAStatus nvEndPicture(
     // read == write means empty. Grow the ring before the producer catches the
     // reader so queued surfaces cannot be overwritten or silently lost.
     pthread_mutex_lock(&nvCtx->resolveMutex);
+    const size_t queueWriteIdxBefore = nvCtx->surfaceQueueWriteIdx;
+    const size_t queueReadIdxSnapshot = nvCtx->surfaceQueueReadIdx;
     if (nvCtx->resolveThreadFailed || nvCtx->exiting) {
         pthread_mutex_unlock(&nvCtx->resolveMutex);
         setSurfaceResolving(surface, false);
@@ -3633,10 +5242,23 @@ static VAStatus nvEndPicture(
     nvCtx->surfaceQueue[nvCtx->surfaceQueueWriteIdx] = surface;
     nvCtx->surfaceQueueWriteIdx = (nvCtx->surfaceQueueWriteIdx + 1) % nvCtx->surfaceQueueCapacity;
     nvCtx->lastQueuedSurface = surface;
+    const size_t queueWriteIdxAfter = nvCtx->surfaceQueueWriteIdx;
     pthread_mutex_unlock(&nvCtx->resolveMutex);
+    LOG(
+        "[DECODE] queue push pictureIdx=%d decode_failed=%d read_idx=%zu write_idx_before=%zu write_idx_after=%zu",
+        surface != NULL ? surface->pictureIdx : -1,
+        surface != NULL ? surface->decodeFailed : 1,
+        queueReadIdxSnapshot,
+        queueWriteIdxBefore,
+        queueWriteIdxAfter
+    );
 
     //Wake up the resolve thread
     pthread_cond_signal(&nvCtx->resolveCondition);
+    LOG(
+        "[DECODE] signaled resolve condition pictureIdx=%d",
+        surface != NULL ? surface->pictureIdx : -1
+    );
 
     endDecodeCall(drv, nvCtx);
     return status;
@@ -3649,16 +5271,36 @@ static VAStatus nvSyncSurface(
 {
     NVDriver *drv = (NVDriver*) ctx->pDriverData;
     NVSurface *surface = getObjectPtr(drv, OBJECT_TYPE_SURFACE, render_target);
+    const unsigned long long syncStartUs = nv_getmonotonic_us();
 
     if (surface == NULL) {
         return VA_STATUS_ERROR_INVALID_SURFACE;
     }
 
-    //LOG("Syncing on surface: %d (%p)", surface->pictureIdx, surface);
+    LOG(
+        "[DECODE] SyncSurface begin surface_id=%u pictureIdx=%d resolving=%d decode_failed=%d",
+        render_target,
+        surface->pictureIdx,
+        surface->resolving,
+        surface->decodeFailed
+    );
 
-    waitSurfaceResolved(surface);
+    //wait for resolve to occur before synchronising
+    pthread_mutex_lock(&surface->mutex);
+    if (surface->resolving) {
+        LOG("[DECODE] SyncSurface waiting pictureIdx=%d", surface->pictureIdx);
+        pthread_cond_wait(&surface->cond, &surface->mutex);
+        LOG("[DECODE] SyncSurface wake pictureIdx=%d", surface->pictureIdx);
+    }
+    pthread_mutex_unlock(&surface->mutex);
 
-    //LOG("Surface %d resolved (%p)", surface->pictureIdx, surface);
+    LOG(
+        "[DECODE] SyncSurface done pictureIdx=%d elapsed_us=%llu resolving=%d decode_failed=%d",
+        surface->pictureIdx,
+        nv_getmonotonic_us() - syncStartUs,
+        surface->resolving,
+        surface->decodeFailed
+    );
 
     return VA_STATUS_SUCCESS;
 }
@@ -3679,7 +5321,6 @@ static VAStatus nvQuerySurfaceError(
         void **error_info /*out*/
     )
 {
-    LOG("In %s", __func__);
     return VA_STATUS_ERROR_UNIMPLEMENTED;
 }
 
@@ -3700,7 +5341,6 @@ static VAStatus nvPutSurface(
         unsigned int flags /* de-interlacing flags */
     )
 {
-    LOG("In %s", __func__);
     return VA_STATUS_ERROR_UNIMPLEMENTED;
 }
 
@@ -3712,10 +5352,11 @@ static VAStatus nvQueryImageFormats(
 {
     NVDriver *drv = (NVDriver*) ctx->pDriverData;
 
-    //LOG("In %s", __func__);
-
     *num_formats = 0;
     for (unsigned int i = NV_FORMAT_NONE + 1; i < ARRAY_SIZE(formatsInfo); i++) {
+        if (formatsInfo[i].numPlanes == 0) {
+            continue;
+        }
         if (formatsInfo[i].is16bits && !drv->supports16BitSurface) {
             continue;
         }
@@ -3768,6 +5409,7 @@ static VAStatus nvCreateImage(
     imageBuffer->ptr = memalign(16, imageBuffer->size);
 
     img->imageBuffer = imageBuffer;
+    noteVaImageCreate(imageBuffer->size, image->image_id);
 
     memcpy(&image->format, format, sizeof(VAImageFormat));
     image->buf = imageBufferObject->id;	/* image data buffer */
@@ -3786,16 +5428,27 @@ static VAStatus nvCreateImage(
      * An array indicating the scanline pitch in bytes for each plane.
      * Each plane may have a different pitch. Maximum 3 planes for planar formats
      */
-    for (uint32_t i = 0; i < 3; i++) {
-        image->pitches[i] = i < fmtInfo->numPlanes ? (width >> p[i].ss.x) * fmtInfo->bppc * p[i].channelCount : 0;
+    for (uint32_t i = 0; i < ARRAY_SIZE(image->pitches); i++) {
+        image->pitches[i] = 0;
+    }
+    for (uint32_t i = 0; i < fmtInfo->numPlanes; i++) {
+        image->pitches[i] =
+            (width >> p[i].ss.x) * fmtInfo->bppc * p[i].channelCount;
     }
     /*
      * An array indicating the byte offset from the beginning of the image data
      * to the start of each plane.
      */
-    image->offsets[0] = 0;
-    image->offsets[1] = image->offsets[0] + ((width * height) >> (p[0].ss.x + p[0].ss.y)) * fmtInfo->bppc * p[0].channelCount;
-    image->offsets[2] = image->offsets[1] + ((width * height) >> (p[1].ss.x + p[1].ss.y)) * fmtInfo->bppc * p[1].channelCount;
+    for (uint32_t i = 0; i < ARRAY_SIZE(image->offsets); i++) {
+        image->offsets[i] = 0;
+    }
+    size_t runningOffset = 0;
+    for (uint32_t i = 0; i < fmtInfo->numPlanes; i++) {
+        image->offsets[i] = runningOffset;
+        runningOffset +=
+            ((width * height) >> (p[i].ss.x + p[i].ss.y)) *
+            fmtInfo->bppc * p[i].channelCount;
+    }
 
     return VA_STATUS_SUCCESS;
 }
@@ -3806,8 +5459,7 @@ static VAStatus nvDeriveImage(
         VAImage *image     /* out */
     )
 {
-    //LOG("In %s", __func__);
-    //FAILED because we don't support it
+    // FAILED because we don't support it.
     return VA_STATUS_ERROR_OPERATION_FAILED;
 }
 
@@ -3826,6 +5478,8 @@ static VAStatus nvDestroyImage(
     Object imageBufferObj = getObjectByPtr(drv, OBJECT_TYPE_BUFFER, img->imageBuffer);
 
     if (imageBufferObj != NULL) {
+        const size_t imageBufferSize = img->imageBuffer != NULL ? img->imageBuffer->size : 0;
+        noteVaImageDestroy(imageBufferSize, image);
         if (img->imageBuffer->ptr != NULL) {
             free(img->imageBuffer->ptr);
         }
@@ -3849,7 +5503,6 @@ static VAStatus nvSetImagePalette(
                 unsigned char *palette
     )
 {
-    LOG("In %s", __func__);
     return VA_STATUS_ERROR_UNIMPLEMENTED;
 }
 
@@ -3879,14 +5532,12 @@ static VAStatus nvGetImage(
     const NVFormatInfo *fmtInfo = &formatsInfo[imageObj->format];
     uint32_t offset = 0;
 
-    // The context may already have been destroyed; the resolved image still
-    // belongs to the surface and can be read without the context object.
-    if (surfaceObj->contextId == VA_INVALID_ID) {
-        return VA_STATUS_ERROR_INVALID_CONTEXT;
+    // Uploaded and imported images need no decode context. The surface owns
+    // the resolved image even after its producing context has been destroyed.
+    VAStatus syncStatus = nvSyncSurface(ctx, surface);
+    if (syncStatus != VA_STATUS_SUCCESS) {
+        return syncStatus;
     }
-
-    //wait for the surface to be decoded
-    nvSyncSurface(ctx, surface);
 
     //A failed resolve may leave a surface without an image. Report the decode
     //failure instead of dereferencing a null backing image in the copy below.
@@ -3923,6 +5574,39 @@ static VAStatus nvGetImage(
     return VA_STATUS_SUCCESS;
 }
 
+static bool canPutImageToSurfaceFormat(const NVSurface *surfaceObj, NVFormat imageFormat) {
+    if (surfaceObj == NULL) {
+        return false;
+    }
+
+    switch (imageFormat) {
+    case NV_FORMAT_NV12:
+        return surfaceObj->format == cudaVideoSurfaceFormat_NV12;
+#if NVENCAPI_MAJOR_VERSION >= 13
+    case NV_FORMAT_NV16:
+        return surfaceObj->format == cudaVideoSurfaceFormat_NV16;
+#endif
+    case NV_FORMAT_P010:
+    case NV_FORMAT_P210:
+    case NV_FORMAT_P012:
+    case NV_FORMAT_P016:
+#if NVENCAPI_MAJOR_VERSION >= 13
+        return surfaceObj->format == cudaVideoSurfaceFormat_P016 ||
+               surfaceObj->format == cudaVideoSurfaceFormat_P216;
+#else
+        return surfaceObj->format == cudaVideoSurfaceFormat_P016;
+#endif
+    case NV_FORMAT_444P:
+        return surfaceObj->format == cudaVideoSurfaceFormat_YUV444;
+    case NV_FORMAT_Q416:
+        return surfaceObj->format == cudaVideoSurfaceFormat_YUV444_16Bit;
+    case NV_FORMAT_ARGB:
+        return surfaceObj->rtFormat == VA_RT_FORMAT_RGB32;
+    default:
+        return false;
+    }
+}
+
 static VAStatus nvPutImage(
         VADriverContextP ctx,
         VASurfaceID surface,
@@ -3937,8 +5621,190 @@ static VAStatus nvPutImage(
         unsigned int dest_height
     )
 {
-    LOG("In %s", __func__);
-    return VA_STATUS_SUCCESS;
+    const unsigned long long startUs = nv_getmonotonic_us();
+    NVDriver *drv = (NVDriver*) ctx->pDriverData;
+    NVSurface *surfaceObj = (NVSurface*) getObjectPtr(drv, OBJECT_TYPE_SURFACE, surface);
+    NVImage *imageObj = (NVImage*) getObjectPtr(drv, OBJECT_TYPE_IMAGE, image);
+
+    if (surfaceObj == NULL) {
+        return VA_STATUS_ERROR_INVALID_SURFACE;
+    }
+    if (imageObj == NULL) {
+        return VA_STATUS_ERROR_INVALID_IMAGE;
+    }
+    if (imageObj->imageBuffer == NULL || imageObj->imageBuffer->ptr == NULL) {
+        return VA_STATUS_ERROR_INVALID_BUFFER;
+    }
+    if (src_width == 0 || src_height == 0 || dest_width == 0 || dest_height == 0) {
+        return VA_STATUS_SUCCESS;
+    }
+    if (src_width != dest_width || src_height != dest_height) {
+        LOG(
+            "nvPutImage scaling is unsupported (src=%ux%u dst=%ux%u)",
+            src_width,
+            src_height,
+            dest_width,
+            dest_height
+        );
+        return VA_STATUS_ERROR_UNIMPLEMENTED;
+    }
+    if (src_x < 0 || src_y < 0 || dest_x < 0 || dest_y < 0) {
+        return VA_STATUS_ERROR_INVALID_PARAMETER;
+    }
+    if ((uint32_t)src_x + src_width > imageObj->width ||
+        (uint32_t)src_y + src_height > imageObj->height) {
+        return VA_STATUS_ERROR_INVALID_PARAMETER;
+    }
+    if ((uint32_t)dest_x + dest_width > surfaceObj->width ||
+        (uint32_t)dest_y + dest_height > surfaceObj->height) {
+        return VA_STATUS_ERROR_INVALID_PARAMETER;
+    }
+
+    if (!canPutImageToSurfaceFormat(surfaceObj, imageObj->format)) {
+        LOG(
+            "nvPutImage format mismatch (image_format=%d surface_format=%d)",
+            imageObj->format,
+            surfaceObj->format
+        );
+        return VA_STATUS_ERROR_UNIMPLEMENTED;
+    }
+    LOG(
+        "nvPutImage copy begin surface=%u image=%u src=%d,%d %ux%u dst=%d,%d %ux%u",
+        surface,
+        image,
+        src_x,
+        src_y,
+        src_width,
+        src_height,
+        dest_x,
+        dest_y,
+        dest_width,
+        dest_height
+    );
+
+    const NVFormatInfo *fmtInfo = &formatsInfo[imageObj->format];
+    const NVFormatPlane *planes = fmtInfo->plane;
+    uint32_t imagePlaneOffsets[3] = {0};
+    size_t runningOffset = 0;
+
+    for (uint32_t i = 0; i < fmtInfo->numPlanes; i++) {
+        imagePlaneOffsets[i] = (uint32_t)runningOffset;
+        runningOffset +=
+            ((imageObj->width * imageObj->height) >> (planes[i].ss.x + planes[i].ss.y)) *
+            fmtInfo->bppc * planes[i].channelCount;
+    }
+    if (runningOffset > imageObj->imageBuffer->size) {
+        LOG(
+            "nvPutImage image buffer too small (required=%zu allocated=%zu)",
+            runningOffset,
+            imageObj->imageBuffer->size
+        );
+        return VA_STATUS_ERROR_INVALID_BUFFER;
+    }
+
+    CUcontext currentCtx = NULL;
+    CHECK_CUDA_RESULT_RETURN(cu->cuCtxGetCurrent(&currentCtx), VA_STATUS_ERROR_OPERATION_FAILED);
+    bool pushedCtx = false;
+    if (currentCtx != drv->cudaContext) {
+        CHECK_CUDA_RESULT_RETURN(cu->cuCtxPushCurrent(drv->cudaContext), VA_STATUS_ERROR_OPERATION_FAILED);
+        pushedCtx = true;
+    }
+
+    VAStatus status = VA_STATUS_SUCCESS;
+    if (!drv->backend->realiseSurface(drv, surfaceObj)) {
+        status = VA_STATUS_ERROR_ALLOCATION_FAILED;
+        goto out;
+    }
+    if (surfaceObj->backingImage == NULL) {
+        status = VA_STATUS_ERROR_ALLOCATION_FAILED;
+        goto out;
+    }
+
+    for (uint32_t i = 0; i < fmtInfo->numPlanes; i++) {
+        const NVFormatPlane *plane = &planes[i];
+        const uint32_t xAlign = 1u << plane->ss.x;
+        const uint32_t yAlign = 1u << plane->ss.y;
+
+        if (((uint32_t)src_x % xAlign) != 0 ||
+            ((uint32_t)src_y % yAlign) != 0 ||
+            ((uint32_t)dest_x % xAlign) != 0 ||
+            ((uint32_t)dest_y % yAlign) != 0 ||
+            (src_width % xAlign) != 0 ||
+            (src_height % yAlign) != 0) {
+            status = VA_STATUS_ERROR_INVALID_PARAMETER;
+            goto out;
+        }
+
+        const uint32_t srcPlanePitchBytes =
+            (imageObj->width >> plane->ss.x) * fmtInfo->bppc * plane->channelCount;
+        const uint32_t srcPlaneWidthBytes =
+            (imageObj->width >> plane->ss.x) * fmtInfo->bppc * plane->channelCount;
+        const uint32_t srcPlaneHeight = imageObj->height >> plane->ss.y;
+
+        const uint32_t dstPlaneWidthBytes =
+            (surfaceObj->width >> plane->ss.x) * fmtInfo->bppc * plane->channelCount;
+        const uint32_t dstPlaneHeight = surfaceObj->height >> plane->ss.y;
+
+        const uint32_t srcPlaneXBytes =
+            ((uint32_t)src_x >> plane->ss.x) * fmtInfo->bppc * plane->channelCount;
+        const uint32_t srcPlaneY = (uint32_t)src_y >> plane->ss.y;
+        const uint32_t dstPlaneXBytes =
+            ((uint32_t)dest_x >> plane->ss.x) * fmtInfo->bppc * plane->channelCount;
+        const uint32_t dstPlaneY = (uint32_t)dest_y >> plane->ss.y;
+
+        const uint32_t copyWidthBytes =
+            (src_width >> plane->ss.x) * fmtInfo->bppc * plane->channelCount;
+        const uint32_t copyHeight = src_height >> plane->ss.y;
+
+        if (srcPlaneXBytes + copyWidthBytes > srcPlaneWidthBytes ||
+            srcPlaneY + copyHeight > srcPlaneHeight ||
+            dstPlaneXBytes + copyWidthBytes > dstPlaneWidthBytes ||
+            dstPlaneY + copyHeight > dstPlaneHeight) {
+            status = VA_STATUS_ERROR_INVALID_PARAMETER;
+            goto out;
+        }
+
+        CUDA_MEMCPY2D copy = {
+            .srcXInBytes = 0,
+            .srcY = 0,
+            .srcMemoryType = CU_MEMORYTYPE_HOST,
+            .srcHost = PTROFF(
+                imageObj->imageBuffer->ptr,
+                imagePlaneOffsets[i] + ((size_t)srcPlaneY * srcPlanePitchBytes) + srcPlaneXBytes
+            ),
+            .srcPitch = srcPlanePitchBytes,
+            .dstXInBytes = dstPlaneXBytes,
+            .dstY = dstPlaneY,
+            .dstMemoryType = CU_MEMORYTYPE_ARRAY,
+            .dstArray = surfaceObj->backingImage->arrays[i],
+            .WidthInBytes = copyWidthBytes,
+            .Height = copyHeight
+        };
+
+        if (CHECK_CUDA_RESULT(cu->cuMemcpy2D(&copy))) {
+            status = VA_STATUS_ERROR_OPERATION_FAILED;
+            goto out;
+        }
+    }
+    LOG(
+        "nvPutImage copy success surface=%u image=%u copied=%ux%u",
+        surface,
+        image,
+        src_width,
+        src_height
+    );
+
+out:
+    if (pushedCtx && CHECK_CUDA_RESULT(cu->cuCtxPopCurrent(NULL))) {
+        status = VA_STATUS_ERROR_OPERATION_FAILED;
+    }
+    LOG(
+        "nvPutImage done status=%d elapsed_us=%llu pushed_ctx=%s",
+        status,
+        nv_getmonotonic_us() - startUs,
+        pushedCtx ? "yes" : "no"
+    );
+    return status;
 }
 
 static VAStatus nvQuerySubpictureFormats(
@@ -3948,7 +5814,6 @@ static VAStatus nvQuerySubpictureFormats(
         unsigned int *num_formats  /* out */
     )
 {
-    LOG("In %s", __func__);
     *num_formats = 0;
     return VA_STATUS_SUCCESS;
 }
@@ -3959,7 +5824,6 @@ static VAStatus nvCreateSubpicture(
         VASubpictureID *subpicture   /* out */
     )
 {
-    LOG("In %s", __func__);
     return VA_STATUS_ERROR_UNIMPLEMENTED;
 }
 
@@ -3968,7 +5832,6 @@ static VAStatus nvDestroySubpicture(
         VASubpictureID subpicture
     )
 {
-    LOG("In %s", __func__);
     return VA_STATUS_ERROR_UNIMPLEMENTED;
 }
 
@@ -3978,7 +5841,6 @@ static VAStatus nvSetSubpictureImage(
                 VAImageID image
         )
 {
-    LOG("In %s", __func__);
     return VA_STATUS_ERROR_UNIMPLEMENTED;
 }
 
@@ -3990,7 +5852,6 @@ static VAStatus nvSetSubpictureChromakey(
         unsigned int chromakey_mask
     )
 {
-    LOG("In %s", __func__);
     return VA_STATUS_ERROR_UNIMPLEMENTED;
 }
 
@@ -4000,7 +5861,6 @@ static VAStatus nvSetSubpictureGlobalAlpha(
         float global_alpha
     )
 {
-    LOG("In %s", __func__);
     return VA_STATUS_ERROR_UNIMPLEMENTED;
 }
 
@@ -4024,7 +5884,6 @@ static VAStatus nvAssociateSubpicture(
         unsigned int flags
     )
 {
-    LOG("In %s", __func__);
     return VA_STATUS_ERROR_UNIMPLEMENTED;
 }
 
@@ -4035,7 +5894,6 @@ static VAStatus nvDeassociateSubpicture(
         int num_surfaces
     )
 {
-    LOG("In %s", __func__);
     return VA_STATUS_ERROR_UNIMPLEMENTED;
 }
 
@@ -4045,7 +5903,6 @@ static VAStatus nvQueryDisplayAttributes(
         int *num_attributes		/* out */
         )
 {
-    LOG("In %s", __func__);
     *num_attributes = 0;
     return VA_STATUS_SUCCESS;
 }
@@ -4056,7 +5913,6 @@ static VAStatus nvGetDisplayAttributes(
         int num_attributes
         )
 {
-    LOG("In %s", __func__);
     return VA_STATUS_ERROR_UNIMPLEMENTED;
 }
 
@@ -4066,7 +5922,6 @@ static VAStatus nvSetDisplayAttributes(
                 int num_attributes
         )
 {
-    LOG("In %s", __func__);
     return VA_STATUS_ERROR_UNIMPLEMENTED;
 }
 
@@ -4084,7 +5939,7 @@ static VAStatus nvQuerySurfaceAttributes(
         return VA_STATUS_ERROR_INVALID_CONFIG;
     }
 
-    if (cfg->entrypoint == VAEntrypointVideoProc) {
+    if (!drv->enableNvenc && cfg->entrypoint == VAEntrypointVideoProc) {
         if (num_attribs != NULL) {
             *num_attribs = drv->supports16BitSurface ? 14 : 13;
         }
@@ -4147,11 +6002,125 @@ static VAStatus nvQuerySurfaceAttributes(
         return VA_STATUS_SUCCESS;
     }
 
+    if (isVideoProcEntrypoint(cfg->entrypoint)) {
+        unsigned int pixelFormatCount = 1; // NV12
+#if NVENCAPI_MAJOR_VERSION >= 13
+        pixelFormatCount += 1; // NV16
+#endif
+        if (drv->supports16BitSurface) {
+            pixelFormatCount += 3; // P010, P012, P016
+#if NVENCAPI_MAJOR_VERSION >= 13
+            pixelFormatCount += 1; // P210
+#endif
+        }
+        if (drv->supports444Surface) {
+            pixelFormatCount += 1; // 444P
+#if VA_CHECK_VERSION(1, 20, 0)
+            if (drv->supports16BitSurface) {
+                pixelFormatCount += 1; // Q416
+            }
+#endif
+        }
+        pixelFormatCount += 1; // ARGB
+
+        if (num_attribs != NULL) {
+            *num_attribs = 4 + pixelFormatCount;
+        }
+        if (attrib_list == NULL) {
+            return VA_STATUS_SUCCESS;
+        }
+
+        unsigned int i = 0;
+        attrib_list[i].type = VASurfaceAttribMinWidth;
+        attrib_list[i].flags = 0;
+        attrib_list[i].value.type = VAGenericValueTypeInteger;
+        attrib_list[i].value.value.i = 1;
+        i++;
+
+        attrib_list[i].type = VASurfaceAttribMinHeight;
+        attrib_list[i].flags = 0;
+        attrib_list[i].value.type = VAGenericValueTypeInteger;
+        attrib_list[i].value.value.i = 1;
+        i++;
+
+        attrib_list[i].type = VASurfaceAttribMaxWidth;
+        attrib_list[i].flags = 0;
+        attrib_list[i].value.type = VAGenericValueTypeInteger;
+        attrib_list[i].value.value.i = 16384;
+        i++;
+
+        attrib_list[i].type = VASurfaceAttribMaxHeight;
+        attrib_list[i].flags = 0;
+        attrib_list[i].value.type = VAGenericValueTypeInteger;
+        attrib_list[i].value.value.i = 16384;
+        i++;
+
+        attrib_list[i].type = VASurfaceAttribPixelFormat;
+        attrib_list[i].flags = 0;
+        attrib_list[i].value.type = VAGenericValueTypeInteger;
+        attrib_list[i].value.value.i = VA_FOURCC_NV12;
+        i++;
+#if NVENCAPI_MAJOR_VERSION >= 13
+        attrib_list[i].type = VASurfaceAttribPixelFormat;
+        attrib_list[i].flags = 0;
+        attrib_list[i].value.type = VAGenericValueTypeInteger;
+        attrib_list[i].value.value.i = VA_FOURCC_NV16;
+        i++;
+#endif
+        if (drv->supports16BitSurface) {
+            attrib_list[i].type = VASurfaceAttribPixelFormat;
+            attrib_list[i].flags = 0;
+            attrib_list[i].value.type = VAGenericValueTypeInteger;
+            attrib_list[i].value.value.i = VA_FOURCC_P010;
+            i++;
+            attrib_list[i].type = VASurfaceAttribPixelFormat;
+            attrib_list[i].flags = 0;
+            attrib_list[i].value.type = VAGenericValueTypeInteger;
+            attrib_list[i].value.value.i = VA_FOURCC_P012;
+            i++;
+            attrib_list[i].type = VASurfaceAttribPixelFormat;
+            attrib_list[i].flags = 0;
+            attrib_list[i].value.type = VAGenericValueTypeInteger;
+            attrib_list[i].value.value.i = VA_FOURCC_P016;
+            i++;
+#if NVENCAPI_MAJOR_VERSION >= 13
+            attrib_list[i].type = VASurfaceAttribPixelFormat;
+            attrib_list[i].flags = 0;
+            attrib_list[i].value.type = VAGenericValueTypeInteger;
+            attrib_list[i].value.value.i = VA_FOURCC_P210;
+            i++;
+#endif
+        }
+        if (drv->supports444Surface) {
+            attrib_list[i].type = VASurfaceAttribPixelFormat;
+            attrib_list[i].flags = 0;
+            attrib_list[i].value.type = VAGenericValueTypeInteger;
+            attrib_list[i].value.value.i = VA_FOURCC_444P;
+            i++;
+#if VA_CHECK_VERSION(1, 20, 0)
+            if (drv->supports16BitSurface) {
+                attrib_list[i].type = VASurfaceAttribPixelFormat;
+                attrib_list[i].flags = 0;
+                attrib_list[i].value.type = VAGenericValueTypeInteger;
+                attrib_list[i].value.value.i = VA_FOURCC_Q416;
+                i++;
+            }
+#endif
+        }
+        attrib_list[i].type = VASurfaceAttribPixelFormat;
+        attrib_list[i].flags = 0;
+        attrib_list[i].value.type = VAGenericValueTypeInteger;
+        attrib_list[i].value.value.i = VA_FOURCC_ARGB;
+
+        return VA_STATUS_SUCCESS;
+    }
+
     //LOG("with %d (%d) %p %d", cfg->cudaCodec, cfg->bitDepth, attrib_list, *num_attribs);
 
-    if (cfg->chromaFormat != cudaVideoChromaFormat_420 && cfg->chromaFormat != cudaVideoChromaFormat_444) {
-        //TODO not sure what pixel formats are needed for 422 formats
-        LOG("Unknown chroma format: %d", cfg->chromaFormat);
+    if (cfg->chromaFormat != cudaVideoChromaFormat_420 &&
+        cfg->chromaFormat != cudaVideoChromaFormat_422 &&
+        cfg->chromaFormat != cudaVideoChromaFormat_444) {
+        LOG("Unknown chrome format: %d", cfg->chromaFormat);
         return VA_STATUS_ERROR_INVALID_CONFIG;
     }
 
@@ -4161,7 +6130,11 @@ static VAStatus nvQuerySurfaceAttributes(
         return VA_STATUS_ERROR_INVALID_CONFIG;
     }
 
-    if (cfg->surfaceFormat == cudaVideoSurfaceFormat_P016 && !drv->supports16BitSurface) {
+    if ((cfg->surfaceFormat == cudaVideoSurfaceFormat_P016
+#if NVENCAPI_MAJOR_VERSION >= 13
+         || cfg->surfaceFormat == cudaVideoSurfaceFormat_P216
+#endif
+        ) && !drv->supports16BitSurface) {
         //TODO not sure what pixel formats are needed for 422 and 444 formats
         LOG("16 bits surfaces not supported: %d", cfg->chromaFormat);
         return VA_STATUS_ERROR_INVALID_CONFIG;
@@ -4174,6 +6147,11 @@ static VAStatus nvQuerySurfaceAttributes(
 #if VA_CHECK_VERSION(1, 20, 0)
             cnt += 1;
 #endif
+        } else if (cfg->chromaFormat == cudaVideoChromaFormat_422) {
+            cnt += 1;
+            if (drv->supports16BitSurface) {
+                cnt += 1;
+            }
         } else {
             cnt += 1;
             if (drv->supports16BitSurface) {
@@ -4234,6 +6212,19 @@ static VAStatus nvQuerySurfaceAttributes(
             attrib_list[attrib_idx].value.value.i = VA_FOURCC_Q416;
             attrib_idx += 1;
 #endif
+        } else if (cfg->chromaFormat == cudaVideoChromaFormat_422) {
+            attrib_list[attrib_idx].type = VASurfaceAttribPixelFormat;
+            attrib_list[attrib_idx].flags = 0;
+            attrib_list[attrib_idx].value.type = VAGenericValueTypeInteger;
+            attrib_list[attrib_idx].value.value.i = VA_FOURCC_NV16;
+            attrib_idx += 1;
+            if (drv->supports16BitSurface) {
+                attrib_list[attrib_idx].type = VASurfaceAttribPixelFormat;
+                attrib_list[attrib_idx].flags = 0;
+                attrib_list[attrib_idx].value.type = VAGenericValueTypeInteger;
+                attrib_list[attrib_idx].value.value.i = VA_FOURCC_P210;
+                attrib_idx += 1;
+            }
         } else {
             attrib_list[attrib_idx].type = VASurfaceAttribPixelFormat;
             attrib_list[attrib_idx].flags = 0;
@@ -4272,9 +6263,32 @@ static VAStatus nvBufferInfo(
            unsigned int *num_elements /* out */
 )
 {
-    LOG("In %s", __func__);
-    *size=0;
-    *num_elements=0;
+    NVDriver *drv = (NVDriver*) ctx->pDriverData;
+    NVBuffer *buf = getObjectPtr(drv, OBJECT_TYPE_BUFFER, buf_id);
+
+    if (buf == NULL) {
+        return VA_STATUS_ERROR_INVALID_BUFFER;
+    }
+    if (type == NULL || size == NULL || num_elements == NULL) {
+        return VA_STATUS_ERROR_INVALID_PARAMETER;
+    }
+
+    *type = buf->bufferType;
+    *num_elements = buf->elements > 0 ? buf->elements : 1;
+    if (buf->elements > 0) {
+        *size = (unsigned int)(buf->size / buf->elements);
+    } else {
+        *size = (unsigned int)buf->size;
+    }
+
+    LOG(
+        "BufferInfo id=%u type=%d size=%u num_elements=%u total=%zu",
+        buf_id,
+        *type,
+        *size,
+        *num_elements,
+        buf->size
+    );
 
     return VA_STATUS_SUCCESS;
 }
@@ -4285,7 +6299,6 @@ static VAStatus nvAcquireBufferHandle(
             VABufferInfo *      buf_info        /* in/out */
         )
 {
-    LOG("In %s", __func__);
     return VA_STATUS_ERROR_UNIMPLEMENTED;
 }
 
@@ -4294,7 +6307,6 @@ static VAStatus nvReleaseBufferHandle(
             VABufferID          buf_id          /* in */
         )
 {
-    LOG("In %s", __func__);
     return VA_STATUS_ERROR_UNIMPLEMENTED;
 }
 
@@ -4317,7 +6329,6 @@ static VAStatus nvLockSurface(
                        */
 )
 {
-    LOG("In %s", __func__);
     return VA_STATUS_ERROR_UNIMPLEMENTED;
 }
 
@@ -4326,7 +6337,6 @@ static VAStatus nvUnlockSurface(
                 VASurfaceID surface
         )
 {
-    LOG("In %s", __func__);
     return VA_STATUS_ERROR_UNIMPLEMENTED;
 }
 
@@ -4335,7 +6345,6 @@ static VAStatus nvCreateMFContext(
             VAMFContextID *mfe_context    /* out */
         )
 {
-    LOG("In %s", __func__);
     return VA_STATUS_ERROR_UNIMPLEMENTED;
 }
 
@@ -4345,7 +6354,6 @@ static VAStatus nvMFAddContext(
             VAContextID context
         )
 {
-    LOG("In %s", __func__);
     return VA_STATUS_ERROR_UNIMPLEMENTED;
 }
 
@@ -4355,7 +6363,6 @@ static VAStatus nvMFReleaseContext(
             VAContextID context
         )
 {
-    LOG("In %s", __func__);
     return VA_STATUS_ERROR_UNIMPLEMENTED;
 }
 
@@ -4366,7 +6373,6 @@ static VAStatus nvMFSubmit(
             int num_contexts
         )
 {
-    LOG("In %s", __func__);
     return VA_STATUS_ERROR_UNIMPLEMENTED;
 }
 static VAStatus nvCreateBuffer2(
@@ -4380,7 +6386,6 @@ static VAStatus nvCreateBuffer2(
             VABufferID *buf_id                  /* out */
     )
 {
-    LOG("In %s", __func__);
     return VA_STATUS_ERROR_UNIMPLEMENTED;
 }
 
@@ -4391,8 +6396,105 @@ static VAStatus nvQueryProcessingRate(
             unsigned int *processing_rate	/* out */
         )
 {
-    LOG("In %s", __func__);
     return VA_STATUS_ERROR_UNIMPLEMENTED;
+}
+
+static bool nvIsVideoProcContext(const NVContext *nvCtx) {
+    return nvCtx != NULL && isVideoProcEntrypoint(nvCtx->entrypoint);
+}
+
+static VAStatus nvQueryVideoProcFilters(
+            VADriverContextP    ctx,
+            VAContextID         context,
+            VAProcFilterType   *filters,
+            unsigned int       *num_filters
+        )
+{
+    NVDriver *drv = (NVDriver*) ctx->pDriverData;
+    NVContext *nvCtx = (NVContext*) getObjectPtr(drv, OBJECT_TYPE_CONTEXT, context);
+    if (!nvIsVideoProcContext(nvCtx)) {
+        return VA_STATUS_ERROR_INVALID_CONTEXT;
+    }
+    if (num_filters == NULL) {
+        return VA_STATUS_ERROR_INVALID_PARAMETER;
+    }
+    if (filters != NULL && *num_filters > 0) {
+        // No optional filters are supported for now.
+    }
+    *num_filters = 0;
+    return VA_STATUS_SUCCESS;
+}
+
+static VAStatus nvQueryVideoProcFilterCaps(
+            VADriverContextP    ctx,
+            VAContextID         context,
+            VAProcFilterType    type,
+            void               *filter_caps,
+            unsigned int       *num_filter_caps
+        )
+{
+    (void) type;
+    (void) filter_caps;
+    NVDriver *drv = (NVDriver*) ctx->pDriverData;
+    NVContext *nvCtx = (NVContext*) getObjectPtr(drv, OBJECT_TYPE_CONTEXT, context);
+    if (!nvIsVideoProcContext(nvCtx)) {
+        return VA_STATUS_ERROR_INVALID_CONTEXT;
+    }
+    if (num_filter_caps == NULL) {
+        return VA_STATUS_ERROR_INVALID_PARAMETER;
+    }
+    *num_filter_caps = 0;
+    return VA_STATUS_ERROR_UNSUPPORTED_FILTER;
+}
+
+static VAStatus nvQueryVideoProcPipelineCaps(
+            VADriverContextP    ctx,
+            VAContextID         context,
+            VABufferID         *filters,
+            unsigned int        num_filters,
+            VAProcPipelineCaps *pipeline_caps
+        )
+{
+    (void) filters;
+    NVDriver *drv = (NVDriver*) ctx->pDriverData;
+    NVContext *nvCtx = (NVContext*) getObjectPtr(drv, OBJECT_TYPE_CONTEXT, context);
+    if (!nvIsVideoProcContext(nvCtx)) {
+        return VA_STATUS_ERROR_INVALID_CONTEXT;
+    }
+    if (pipeline_caps == NULL) {
+        return VA_STATUS_ERROR_INVALID_PARAMETER;
+    }
+    if (num_filters != 0) {
+        return VA_STATUS_ERROR_UNSUPPORTED_FILTER;
+    }
+
+    pipeline_caps->pipeline_flags = 0;
+    pipeline_caps->filter_flags = 0;
+    pipeline_caps->num_forward_references = 0;
+    pipeline_caps->num_backward_references = 0;
+    pipeline_caps->rotation_flags = 1u << VA_ROTATION_NONE;
+    pipeline_caps->blend_flags = 0;
+    pipeline_caps->mirror_flags = 1u << VA_MIRROR_NONE;
+    pipeline_caps->num_additional_outputs = 0;
+    pipeline_caps->max_input_width = 16384;
+    pipeline_caps->max_input_height = 16384;
+    pipeline_caps->min_input_width = 1;
+    pipeline_caps->min_input_height = 1;
+    pipeline_caps->max_output_width = 16384;
+    pipeline_caps->max_output_height = 16384;
+    pipeline_caps->min_output_width = 1;
+    pipeline_caps->min_output_height = 1;
+
+    pipeline_caps->input_color_standards = NULL;
+    pipeline_caps->num_input_color_standards = 0;
+    pipeline_caps->output_color_standards = NULL;
+    pipeline_caps->num_output_color_standards = 0;
+    pipeline_caps->input_pixel_format = NULL;
+    pipeline_caps->num_input_pixel_formats = 0;
+    pipeline_caps->output_pixel_format = NULL;
+    pipeline_caps->num_output_pixel_formats = 0;
+
+    return VA_STATUS_SUCCESS;
 }
 
 static VAStatus nvExportSurfaceHandle(
@@ -4404,6 +6506,7 @@ static VAStatus nvExportSurfaceHandle(
 )
 {
     NVDriver *drv = (NVDriver*) ctx->pDriverData;
+    VAStatus status = VA_STATUS_SUCCESS;
 
     if ((mem_type & VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2) == 0) {
         return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
@@ -4417,7 +6520,13 @@ static VAStatus nvExportSurfaceHandle(
         return VA_STATUS_ERROR_INVALID_SURFACE;
     }
 
-    //LOG("Exporting surface: %d (%p)", surface->pictureIdx, surface);
+    LOG(
+        "[DECODE] ExportSurfaceHandle begin surface_id=%u pictureIdx=%d mem_type=0x%x flags=0x%x",
+        surface_id,
+        surface->pictureIdx,
+        mem_type,
+        flags
+    );
 
     waitSurfaceResolved(surface);
 
@@ -4425,29 +6534,59 @@ static VAStatus nvExportSurfaceHandle(
 
     if (!drv->backend->realiseSurface(drv, surface)) {
         LOG("Unable to export surface");
-        CHECK_CUDA_RESULT_RETURN(cu->cuCtxPopCurrent(NULL), VA_STATUS_ERROR_OPERATION_FAILED);
-        return VA_STATUS_ERROR_ALLOCATION_FAILED;
+        LOG("[DECODE] ExportSurfaceHandle failed to realise surface pictureIdx=%d", surface->pictureIdx);
+        status = VA_STATUS_ERROR_ALLOCATION_FAILED;
+        goto out;
     }
 
     VADRMPRIMESurfaceDescriptor *ptr = (VADRMPRIMESurfaceDescriptor*) descriptor;
 
-    drv->backend->fillExportDescriptor(drv, surface, ptr);
+    if (!drv->backend->fillExportDescriptor(drv, surface, ptr)) {
+        LOG("[DECODE] ExportSurfaceHandle failed to fill export descriptor pictureIdx=%d", surface->pictureIdx);
+        status = VA_STATUS_ERROR_ALLOCATION_FAILED;
+        goto out;
+    }
+    LOG(
+        "[DECODE] ExportSurfaceHandle descriptor fourcc=0x%x size=%ux%u objects=%u layers=%u",
+        ptr->fourcc,
+        ptr->width,
+        ptr->height,
+        ptr->num_objects,
+        ptr->num_layers
+    );
+    for (uint32_t i = 0; i < ptr->num_layers; i++) {
+        const uint32_t objectIndex =
+            ptr->layers[i].num_planes > 0 ? ptr->layers[i].object_index[0] : 0;
+        const uint64_t modifier =
+            (ptr->layers[i].num_planes > 0 && objectIndex < ptr->num_objects)
+                ? ptr->objects[objectIndex].drm_format_modifier
+                : 0;
+        LOG(
+            "[DECODE] ExportSurfaceHandle layer[%u] drm_format=0x%x planes=%u obj0=%u pitch0=%u offset0=%u modifier0=0x%llx",
+            i,
+            ptr->layers[i].drm_format,
+            ptr->layers[i].num_planes,
+            objectIndex,
+            ptr->layers[i].num_planes > 0 ? ptr->layers[i].pitch[0] : 0,
+            ptr->layers[i].num_planes > 0 ? ptr->layers[i].offset[0] : 0,
+            (unsigned long long)modifier
+        );
+    }
 
     // LOG("Exporting with w:%d h:%d o:%d p:%d m:%" PRIx64 " o:%d p:%d m:%" PRIx64, ptr->width, ptr->height, ptr->layers[0].offset[0],
     //                                                             ptr->layers[0].pitch[0], ptr->objects[0].drm_format_modifier,
     //                                                             ptr->layers[1].offset[0], ptr->layers[1].pitch[0],
     //                                                             ptr->objects[1].drm_format_modifier);
-
+out:
     CHECK_CUDA_RESULT_RETURN(cu->cuCtxPopCurrent(NULL), VA_STATUS_ERROR_OPERATION_FAILED);
-
-    return VA_STATUS_SUCCESS;
+    return status;
 }
 
 static VAStatus nvTerminate( VADriverContextP ctx )
 {
     NVDriver *drv = (NVDriver*) ctx->pDriverData;
+    bool lastInstance = false;
     LOG("Terminating %p", ctx);
-
     CHECK_CUDA_RESULT_RETURN(cu->cuCtxPushCurrent(drv->cudaContext), VA_STATUS_ERROR_OPERATION_FAILED);
 
     // A resolver thread that refuses to join leaves live objects behind. We
@@ -4503,15 +6642,32 @@ static VAStatus nvTerminate( VADriverContextP ctx )
 
     pthread_mutex_lock(&concurrency_mutex);
     instances--;
+    lastInstance = instances == 0;
     LOG("Now have %d (%d max) instances", instances, max_instances);
     pthread_mutex_unlock(&concurrency_mutex);
 
-    nvStatsLog(drv, "final");
-
-    CHECK_CUDA_RESULT_RETURN(cu->cuCtxDestroy(drv->cudaContext), VA_STATUS_ERROR_OPERATION_FAILED);
+    if (drv->usesPrimaryCudaContext) {
+        CHECK_CUDA_RESULT_RETURN(cu->cuDevicePrimaryCtxRelease(drv->cudaGpuId), VA_STATUS_ERROR_OPERATION_FAILED);
+    } else {
+        CHECK_CUDA_RESULT_RETURN(cu->cuCtxDestroy(drv->cudaContext), VA_STATUS_ERROR_OPERATION_FAILED);
+    }
     drv->cudaContext = NULL;
 
+    free(drv->objects.buf);
+    free(drv->images.buf);
     free(drv);
+
+    if (lastInstance) {
+        if (nvEnableExperimentalDirectEncodeCudaArrayNv12() ||
+            nvEnableExperimentalDirectEncodeCudaPtrNv12()) {
+            LOG(
+                "Skipping global CUDA/NVDEC/NVENC function table release after last instance shutdown while experimental direct NV12 path is enabled"
+            );
+        } else {
+            resetProcessTransientState();
+            LOG("Reset process transient state after last instance shutdown; retaining global codec function tables until library unload");
+        }
+    }
 
     return VA_STATUS_SUCCESS;
 }
@@ -4578,12 +6734,41 @@ static const struct VADriverVTable vtable = {
     VTABLE(ExportSurfaceHandle),
 };
 
+static const struct VADriverVTableVPP vtable_vpp = {
+    .version = VA_DRIVER_VTABLE_VPP_VERSION,
+    .vaQueryVideoProcFilters = &nvQueryVideoProcFilters,
+    .vaQueryVideoProcFilterCaps = &nvQueryVideoProcFilterCaps,
+    .vaQueryVideoProcPipelineCaps = &nvQueryVideoProcPipelineCaps,
+};
+
 __attribute__((visibility("default")))
 VAStatus __vaDriverInit_1_0(VADriverContextP ctx);
 
 __attribute__((visibility("default")))
 VAStatus __vaDriverInit_1_0(VADriverContextP ctx) {
+    uint64_t backoffRemainingNs = 0;
+    const bool backoffActive = cudaInitBackoffActive(&backoffRemainingNs);
+    const bool backoffForced = cudaInitBackoffForced();
+    const bool disableCudaInitBackoff =
+        isTruthyEnv(getenv("NVD_DISABLE_CUDA_INIT_BACKOFF"));
+    if (nvEncodeRequested() && backoffActive && (!disableCudaInitBackoff || backoffForced)) {
+        LOG(
+            backoffForced
+                ? "Skipping VA-API init during forced CUDA init backoff after fatal error (remaining_ms=%llu)"
+                : "Skipping VA-API init during CUDA init backoff (remaining_ms=%llu)",
+            (unsigned long long) (backoffRemainingNs / 1000000ull)
+        );
+        return VA_STATUS_ERROR_ALLOCATION_FAILED;
+    }
+    if (backoffActive && disableCudaInitBackoff) {
+        LOG(
+            "CUDA init backoff active but disabled by env (remaining_ms=%llu)",
+            (unsigned long long) (backoffRemainingNs / 1000000ull)
+        );
+    }
+
     LOG("Initialising NVIDIA VA-API Driver");
+    bool instance_acquired = false;
 
     //drm_state can be passed in with any display type, including X11. But if it's X11, we don't
     //want to use the fd as it'll likely be an Intel GPU, as NVIDIA doesn't support DRI3 at the moment
@@ -4609,19 +6794,37 @@ VAStatus __vaDriverInit_1_0(VADriverContextP ctx) {
         return VA_STATUS_ERROR_HW_BUSY;
     }
     instances++;
+    instance_acquired = true;
     pthread_mutex_unlock(&concurrency_mutex);
 
-    //check to make sure we initialised the CUDA functions correctly
-    if (cu == NULL || cv == NULL) {
+    if (!ensureGlobalCodecFunctionsLoaded()) {
+        pthread_mutex_lock(&concurrency_mutex);
+        if (instance_acquired) {
+            instances--;
+            LOG("Init failed before driver creation, rolled back instances to %d (%d max)", instances, max_instances);
+        }
+        pthread_mutex_unlock(&concurrency_mutex);
         return VA_STATUS_ERROR_OPERATION_FAILED;
     }
 
     NVDriver *drv = (NVDriver*) calloc(1, sizeof(NVDriver));
+    if (drv == NULL) {
+        pthread_mutex_lock(&concurrency_mutex);
+        if (instance_acquired) {
+            instances--;
+            LOG("Init failed on calloc, rolled back instances to %d (%d max)", instances, max_instances);
+        }
+        pthread_mutex_unlock(&concurrency_mutex);
+        return VA_STATUS_ERROR_ALLOCATION_FAILED;
+    }
     ctx->pDriverData = drv;
 
     drv->cu = cu;
     drv->cv = cv;
+    drv->enableNvenc = nvEncodeRequested();
     drv->useCorrectNV12Format = true;
+    drv->allowDirectDmabufCudaImport = false;
+    drv->allowDmabufExportIoctl = true;
     drv->cudaGpuId = gpu;
     //make sure that we want the default GPU, and that a DRM fd that we care about is passed in
     drv->drmFd = drmFd;
@@ -4641,16 +6844,20 @@ VAStatus __vaDriverInit_1_0(VADriverContextP ctx) {
     }
 
     ctx->max_profiles = MAX_PROFILES;
-    ctx->max_entrypoints = 1;
-    ctx->max_attributes = 1;
+    ctx->max_entrypoints = 3;
+    ctx->max_attributes = 8;
     ctx->max_display_attributes = 1;
     ctx->max_image_formats = ARRAY_SIZE(formatsInfo) - 1;
     ctx->max_subpic_formats = 1;
 
     if (backend == DIRECT) {
-        ctx->str_vendor = "VA-API NVDEC driver [direct backend]";
+        ctx->str_vendor = drv->enableNvenc
+            ? "VA-API NVDEC/NVENC driver [direct backend]"
+            : "VA-API NVDEC driver [direct backend]";
     } else if (backend == EGL) {
-        ctx->str_vendor = "VA-API NVDEC driver [egl backend]";
+        ctx->str_vendor = drv->enableNvenc
+            ? "VA-API NVDEC/NVENC driver [egl backend]"
+            : "VA-API NVDEC driver [egl backend]";
     }
 
     pthread_mutexattr_t attrib;
@@ -4662,15 +6869,41 @@ VAStatus __vaDriverInit_1_0(VADriverContextP ctx) {
 
     if (!drv->backend->initExporter(drv)) {
         LOG("Exporter failed");
+        pthread_mutex_lock(&concurrency_mutex);
+        if (instance_acquired) {
+            instances--;
+            LOG("Init failed in initExporter, rolled back instances to %d (%d max)", instances, max_instances);
+        }
+        pthread_mutex_unlock(&concurrency_mutex);
         free(drv);
         return VA_STATUS_ERROR_OPERATION_FAILED;
     }
 
-    if (CHECK_CUDA_RESULT(cu->cuCtxCreate(&drv->cudaContext, CU_CTX_SCHED_BLOCKING_SYNC, drv->cudaGpuId))) {
+    if (!initCudaContext(drv)) {
         drv->backend->releaseExporter(drv);
+        pthread_mutex_lock(&concurrency_mutex);
+        if (instance_acquired) {
+            instances--;
+            LOG("Init failed in CUDA context setup, rolled back instances to %d (%d max)", instances, max_instances);
+        }
+        pthread_mutex_unlock(&concurrency_mutex);
         free(drv);
         return VA_STATUS_ERROR_OPERATION_FAILED;
     }
+
+    probeEncodeSupport(drv);
+    LOG(
+        "driver init encode support: h264=%d h26410=%d h264444=%d hevc=%d hevc10=%d hevc422=%d hevc444=%d av1=%d av110=%d",
+        drv->supportsEncodeH264,
+        drv->supportsEncodeH26410Bit,
+        drv->supportsEncodeH264444,
+        drv->supportsEncodeHEVC,
+        drv->supportsEncodeHEVC10Bit,
+        drv->supportsEncodeHEVC422,
+        drv->supportsEncodeHEVC444,
+        drv->supportsEncodeAV1,
+        drv->supportsEncodeAV110Bit
+    );
 
     //CHECK_CUDA_RESULT_RETURN(cv->cuvidCtxLockCreate(&drv->vidLock, drv->cudaContext), VA_STATUS_ERROR_OPERATION_FAILED);
 
@@ -4683,5 +6916,17 @@ VAStatus __vaDriverInit_1_0(VADriverContextP ctx) {
     }
 
     *ctx->vtable = vtable;
+    if (ctx->vtable_vpp != NULL) {
+        *ctx->vtable_vpp = vtable_vpp;
+    }
     return VA_STATUS_SUCCESS;
+}
+
+CudaFunctions *nvCudaFunctions(void) { return cu; }
+
+uint32_t nvDriverInstanceCount(void) {
+    pthread_mutex_lock(&concurrency_mutex);
+    uint32_t count = instances;
+    pthread_mutex_unlock(&concurrency_mutex);
+    return count;
 }

@@ -1,5 +1,6 @@
 #include "vabackend.h"
 #include "backend-common.h"
+#include "egl-import.h"
 #include <stdio.h>
 #include <ffnvcodec/dynlink_loader.h>
 #include <EGL/egl.h>
@@ -14,6 +15,14 @@
 
 #include <drm.h>
 #include <drm_fourcc.h>
+#include <stdint.h>
+#include <sys/mman.h>
+#include <errno.h>
+#include <string.h>
+
+#ifndef VA_FOURCC_NV16
+#define VA_FOURCC_NV16 0x3631564e
+#endif
 
 #ifndef EGL_NV_stream_consumer_eglimage
 #define EGL_NV_stream_consumer_eglimage 1
@@ -54,8 +63,29 @@ static PFNEGLCREATESTREAMKHRPROC eglCreateStreamKHR;
 static PFNEGLDESTROYSTREAMKHRPROC eglDestroyStreamKHR;
 static PFNEGLSTREAMIMAGECONSUMERCONNECTNVPROC eglStreamImageConsumerConnectNV;
 
+void egl_initBackingImageFds(BackingImage *img) {
+    if (img == NULL) {
+        return;
+    }
+    for (uint32_t i = 0; i < ARRAY_SIZE(img->fds); i++) {
+        img->fds[i] = -1;
+    }
+}
+
 static void debug(EGLenum error,const char *command,EGLint messageType,EGLLabelKHR threadLabel,EGLLabelKHR objectLabel,const char* message) {
     LOG("[EGL] %s: %s", command, message);
+}
+
+void eglResetProcessTransientState(void) {
+    eglQueryStreamConsumerEventNV = NULL;
+    eglStreamReleaseImageNV = NULL;
+    eglStreamAcquireImageNV = NULL;
+    eglExportDMABUFImageMESA = NULL;
+    eglExportDMABUFImageQueryMESA = NULL;
+    eglCreateStreamKHR = NULL;
+    eglDestroyStreamKHR = NULL;
+    eglStreamImageConsumerConnectNV = NULL;
+    eglResetImportState();
 }
 
 static void egl_releaseExporter(NVDriver *drv) {
@@ -260,6 +290,10 @@ static bool egl_initExporter(NVDriver *drv) {
         }
     }
 
+    if (drv->enableNvenc) {
+        eglConfigureExternalImport(drv);
+    }
+
     return true;
 }
 
@@ -298,9 +332,7 @@ static BackingImage* createBackingImage(NVDriver *drv, uint32_t width, uint32_t 
     if (img == NULL) {
         return NULL;
     }
-    for (int i = 0; i < 4; i++) {
-        img->fds[i] = -1;
-    }
+    egl_initBackingImageFds(img);
     img->image = image;
     img->arrays[0] = arrays[0];
     img->arrays[1] = arrays[1];
@@ -321,11 +353,21 @@ static BackingImage* createBackingImage(NVDriver *drv, uint32_t width, uint32_t 
         cacheBackingImageFdStat(img, i);
     }
 
+    LOG(
+        "createBackingImage exported: size=%ux%u fourcc=0x%x stride0=%d stride1=%d offset0=%d offset1=%d",
+        img->width,
+        img->height,
+        img->fourcc,
+        img->strides[0],
+        img->strides[1],
+        img->offsets[0],
+        img->offsets[1]
+    );
+
     return img;
 }
 
-
-static bool egl_destroyBackingImage(NVDriver *drv, BackingImage *img) {
+bool egl_destroyBackingImage(NVDriver *drv, BackingImage *img) {
     //if we're attached to a surface, update the surface to remove us
     if (img->surface != NULL) {
         img->surface->backingImage = NULL;
@@ -334,21 +376,37 @@ static bool egl_destroyBackingImage(NVDriver *drv, BackingImage *img) {
     LOG("Destroying BackingImage: %p", img);
     for (int i = 0; i < 4; i++) {
         if (img->fds[i] >= 0) {
-            close(img->fds[i]);
+            backendCloseFd(img->fds[i], "egl_destroy_backing_fd");
+            img->fds[i] = -1;
         }
     }
     //eglStreamReleaseImageNV(drv->eglDisplay, drv->eglStream, surface->eglImage, EGL_NO_SYNC);
     //destroy them rather than releasing them
-    eglDestroyImage(drv->eglDisplay, img->image);
-    CHECK_CUDA_RESULT_RETURN(drv->cu->cuArrayDestroy(img->arrays[0]), false);
-    CHECK_CUDA_RESULT_RETURN(drv->cu->cuArrayDestroy(img->arrays[1]), false);
-    img->arrays[0] = NULL;
-    img->arrays[1] = NULL;
+    if (img->image != EGL_NO_IMAGE) {
+        eglDestroyImage(drv->eglDisplay, img->image);
+        img->image = EGL_NO_IMAGE;
+    }
+
+    for (uint32_t i = 0; i < 3; i++) {
+        if (img->arrays[i] != NULL) {
+            CHECK_CUDA_RESULT_RETURN(drv->cu->cuArrayDestroy(img->arrays[i]), false);
+            img->arrays[i] = NULL;
+        }
+        if (img->cudaImages[i].mipmapArray != NULL) {
+            CHECK_CUDA_RESULT_RETURN(drv->cu->cuMipmappedArrayDestroy(img->cudaImages[i].mipmapArray), false);
+            img->cudaImages[i].mipmapArray = NULL;
+        }
+        if (img->cudaImages[i].extMem != NULL) {
+            CHECK_CUDA_RESULT_RETURN(drv->cu->cuDestroyExternalMemory(img->cudaImages[i].extMem), false);
+            img->cudaImages[i].extMem = NULL;
+        }
+    }
+
     free(img);
     return true;
 }
 
-static void egl_attachBackingImageToSurface(NVSurface *surface, BackingImage *img) {
+void egl_attachBackingImageToSurface(NVSurface *surface, BackingImage *img) {
     surface->backingImage = img;
     img->surface = surface;
     nvBackingImageStoreSurfaceColorMetadata(img, surface);
@@ -357,6 +415,16 @@ static void egl_attachBackingImageToSurface(NVSurface *surface, BackingImage *im
 static void egl_detachBackingImageFromSurface(NVDriver *drv, NVSurface *surface) {
     if (surface->backingImage == NULL) {
         LOG("Cannot detach NULL BackingImage from Surface");
+        return;
+    }
+
+    // External DRM PRIME imports create CUDA-array-only backing images.
+    // These are not pooled and must be destroyed immediately.
+    if (surface->backingImage->image == EGL_NO_IMAGE) {
+        if (!egl_destroyBackingImage(drv, surface->backingImage)) {
+            LOG("Unable to destroy imported backing image");
+        }
+        surface->backingImage = NULL;
         return;
     }
 
@@ -409,7 +477,6 @@ static BackingImage* findFreeBackingImage(NVDriver *drv, NVSurface *surface) {
     return ret;
 }
 
-
 static BackingImage *egl_allocateBackingImage(NVDriver *drv, const NVSurface *surface) {
     CUeglFrame eglframe = {
         .width = surface->width,
@@ -439,6 +506,14 @@ static BackingImage *egl_allocateBackingImage(NVDriver *drv, const NVSurface *su
             LOG("Unknown bitdepth");
         }
         eglframe.cuFormat = CU_AD_FORMAT_UNSIGNED_INT16;
+    } else {
+        LOG(
+            "unsupported EGL surface format=%d bitDepth=%d chroma=%d",
+            surface->format,
+            surface->bitDepth,
+            surface->chromaFormat
+        );
+        return NULL;
     }
     CUDA_ARRAY3D_DESCRIPTOR arrDesc = {
         .Width = eglframe.width,
@@ -448,9 +523,10 @@ static BackingImage *egl_allocateBackingImage(NVDriver *drv, const NVSurface *su
         .Flags = 0,
         .Format = eglframe.cuFormat
     };
+    const bool chroma422 = surface->chromaFormat == cudaVideoChromaFormat_422;
     CUDA_ARRAY3D_DESCRIPTOR arr2Desc = {
         .Width = eglframe.width >> 1,
-        .Height = eglframe.height >> 1,
+        .Height = chroma422 ? eglframe.height : (eglframe.height >> 1),
         .Depth = 0,
         .NumChannels = 2,
         .Flags = 0,
@@ -507,7 +583,130 @@ static BackingImage *egl_allocateBackingImage(NVDriver *drv, const NVSurface *su
 }
 
 static bool copyFrameToSurface(NVDriver *drv, CUdeviceptr ptr, NVSurface *surface, uint32_t pitch) {
-    int bpp = surface->format == cudaVideoSurfaceFormat_NV12 ? 1 : 2;
+    if (surface->rtFormat == VA_RT_FORMAT_RGB32) {
+        if (surface->format != cudaVideoSurfaceFormat_YUV444 &&
+            surface->format != cudaVideoSurfaceFormat_YUV444_16Bit) {
+            LOG("RGB32 export expects YUV444 decode output, got surface format=%d", surface->format);
+            return false;
+        }
+        if (surface->backingImage == NULL || surface->backingImage->arrays[0] == NULL) {
+            LOG("RGB32 export has no backing image/array");
+            return false;
+        }
+
+        const uint32_t bytesPerSample =
+            (surface->format == cudaVideoSurfaceFormat_YUV444_16Bit || surface->bitDepth > 8) ? 2 : 1;
+        const uint32_t srcPlanePitchBytes = surface->width * bytesPerSample;
+        if (pitch < srcPlanePitchBytes) {
+            LOG("RGB32 export invalid pitch=%u (required >= %u)", pitch, srcPlanePitchBytes);
+            return false;
+        }
+
+        const size_t planeBytes = (size_t)srcPlanePitchBytes * surface->height;
+        const size_t argbBytes = (size_t)surface->width * surface->height * 4;
+        uint8_t *yPlane = malloc(planeBytes);
+        uint8_t *uPlane = malloc(planeBytes);
+        uint8_t *vPlane = malloc(planeBytes);
+        uint32_t *argb = (uint32_t *)malloc(argbBytes);
+        if (yPlane == NULL || uPlane == NULL || vPlane == NULL || argb == NULL) {
+            LOG("RGB32 export allocation failed");
+            free(yPlane);
+            free(uPlane);
+            free(vPlane);
+            free(argb);
+            return false;
+        }
+
+        const size_t planeOffsetBytes = (size_t)pitch * surface->height;
+        uint8_t *planes[3] = {yPlane, uPlane, vPlane};
+        for (uint32_t i = 0; i < 3; i++) {
+            CUDA_MEMCPY2D copyPlane = {
+                .srcMemoryType = CU_MEMORYTYPE_DEVICE,
+                .srcDevice = ptr + (CUdeviceptr)(i * planeOffsetBytes),
+                .srcPitch = pitch,
+                .dstMemoryType = CU_MEMORYTYPE_HOST,
+                .dstHost = planes[i],
+                .dstPitch = srcPlanePitchBytes,
+                .WidthInBytes = srcPlanePitchBytes,
+                .Height = surface->height
+            };
+            if (CHECK_CUDA_RESULT(drv->cu->cuMemcpy2D(&copyPlane))) {
+                free(yPlane);
+                free(uPlane);
+                free(vPlane);
+                free(argb);
+                return false;
+            }
+        }
+
+        for (uint32_t py = 0; py < surface->height; py++) {
+            for (uint32_t px = 0; px < surface->width; px++) {
+                uint8_t yv = 0;
+                uint8_t uv = 128;
+                uint8_t vv = 128;
+
+                if (bytesPerSample == 1) {
+                    const size_t idx = (size_t)py * srcPlanePitchBytes + px;
+                    yv = yPlane[idx];
+                    uv = uPlane[idx];
+                    vv = vPlane[idx];
+                } else {
+                    const size_t idx = (size_t)py * surface->width + px;
+                    yv = (uint8_t)(((const uint16_t *)yPlane)[idx] >> 8);
+                    uv = (uint8_t)(((const uint16_t *)uPlane)[idx] >> 8);
+                    vv = (uint8_t)(((const uint16_t *)vPlane)[idx] >> 8);
+                }
+
+                const int c = yv > 16 ? (int)yv - 16 : 0;
+                const int d = (int)uv - 128;
+                const int e = (int)vv - 128;
+                int r = (298 * c + 409 * e + 128) >> 8;
+                int g = (298 * c - 100 * d - 208 * e + 128) >> 8;
+                int b = (298 * c + 516 * d + 128) >> 8;
+                if (r < 0) r = 0; else if (r > 255) r = 255;
+                if (g < 0) g = 0; else if (g > 255) g = 255;
+                if (b < 0) b = 0; else if (b > 255) b = 255;
+
+                argb[(size_t)py * surface->width + px] =
+                    0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+            }
+        }
+
+        CUDA_MEMCPY2D copyArgb = {
+            .srcMemoryType = CU_MEMORYTYPE_HOST,
+            .srcHost = argb,
+            .srcPitch = surface->width * 4,
+            .dstMemoryType = CU_MEMORYTYPE_ARRAY,
+            .dstArray = surface->backingImage->arrays[0],
+            .Height = surface->height,
+            .WidthInBytes = surface->width * 4
+        };
+        const bool ok = !CHECK_CUDA_RESULT(drv->cu->cuMemcpy2D(&copyArgb));
+        free(yPlane);
+        free(uPlane);
+        free(vPlane);
+        free(argb);
+        if (!ok) {
+            return false;
+        }
+
+        pthread_mutex_lock(&surface->mutex);
+        surface->resolving = 0;
+        pthread_cond_signal(&surface->cond);
+        pthread_mutex_unlock(&surface->mutex);
+        return true;
+    }
+
+    int bpp = 2;
+    if (surface->format == cudaVideoSurfaceFormat_NV12
+#if NVENCAPI_MAJOR_VERSION >= 13
+        || surface->format == cudaVideoSurfaceFormat_NV16
+#endif
+       ) {
+        bpp = 1;
+    }
+    const uint32_t chromaHeight =
+        surface->chromaFormat == cudaVideoChromaFormat_422 ? surface->height : (surface->height >> 1);
     CUDA_MEMCPY2D cpy = {
         .srcMemoryType = CU_MEMORYTYPE_DEVICE,
         .srcDevice = ptr,
@@ -525,7 +724,7 @@ static bool copyFrameToSurface(NVDriver *drv, CUdeviceptr ptr, NVSurface *surfac
         .srcPitch = pitch,
         .dstMemoryType = CU_MEMORYTYPE_ARRAY,
         .dstArray = surface->backingImage->arrays[1],
-        .Height = surface->height >> 1,
+        .Height = chromaHeight,
         .WidthInBytes = surface->width * bpp
     };
     CHECK_CUDA_RESULT_RETURN(drv->cu->cuMemcpy2D(&cpy2), false);
@@ -604,41 +803,185 @@ static bool egl_exportCudaPtr(NVDriver *drv, CUdeviceptr ptr, NVSurface *surface
     return true;
 }
 
+static const NVFormatInfo *egl_getFormatInfoByEnum(NVFormat format) {
+    const NVFormatInfo *fmtInfo = NULL;
+
+    switch (format) {
+    case NV_FORMAT_NV12:
+        fmtInfo = &formatsInfo[NV_FORMAT_NV12];
+        break;
+#if NVENCAPI_MAJOR_VERSION >= 13
+    case NV_FORMAT_NV16:
+        fmtInfo = &formatsInfo[NV_FORMAT_NV16];
+        break;
+#endif
+    case NV_FORMAT_P010:
+        fmtInfo = &formatsInfo[NV_FORMAT_P010];
+        break;
+#if NVENCAPI_MAJOR_VERSION >= 13
+    case NV_FORMAT_P210:
+        fmtInfo = &formatsInfo[NV_FORMAT_P210];
+        break;
+#endif
+    case NV_FORMAT_P012:
+        fmtInfo = &formatsInfo[NV_FORMAT_P012];
+        break;
+    case NV_FORMAT_P016:
+        fmtInfo = &formatsInfo[NV_FORMAT_P016];
+        break;
+    case NV_FORMAT_ARGB:
+        fmtInfo = &formatsInfo[NV_FORMAT_ARGB];
+        break;
+    case NV_FORMAT_444P:
+        fmtInfo = &formatsInfo[NV_FORMAT_444P];
+        break;
+#if VA_CHECK_VERSION(1, 20, 0)
+    case NV_FORMAT_Q416:
+        fmtInfo = &formatsInfo[NV_FORMAT_Q416];
+        break;
+#endif
+    default:
+        return NULL;
+    }
+
+    if (fmtInfo->numPlanes == 0) {
+        return NULL;
+    }
+    return fmtInfo;
+}
+
+static const NVFormatInfo *egl_getFormatInfoForBackingImage(const BackingImage *img) {
+    if (img == NULL) {
+        return NULL;
+    }
+
+    const NVFormatInfo *fmtInfo = egl_getFormatInfoByEnum(img->format);
+    if (fmtInfo != NULL) {
+        return fmtInfo;
+    }
+
+    const uint32_t imgFourcc = (uint32_t)img->fourcc;
+    if (imgFourcc == DRM_FORMAT_NV12
+#ifdef DRM_FORMAT_NV21
+        || imgFourcc == DRM_FORMAT_NV21
+#endif
+        || imgFourcc == VA_FOURCC_NV12) {
+        return egl_getFormatInfoByEnum(NV_FORMAT_NV12);
+    }
+
+#if NVENCAPI_MAJOR_VERSION >= 13
+    if (imgFourcc == DRM_FORMAT_NV16 || imgFourcc == VA_FOURCC_NV16) {
+        return egl_getFormatInfoByEnum(NV_FORMAT_NV16);
+    }
+#endif
+
+    if (imgFourcc == DRM_FORMAT_P010 || imgFourcc == VA_FOURCC_P010) {
+        return egl_getFormatInfoByEnum(NV_FORMAT_P010);
+    }
+
+    if (imgFourcc == DRM_FORMAT_P012 || imgFourcc == VA_FOURCC_P012) {
+        return egl_getFormatInfoByEnum(NV_FORMAT_P012);
+    }
+
+    if (imgFourcc == DRM_FORMAT_P016 || imgFourcc == VA_FOURCC_P016) {
+        return egl_getFormatInfoByEnum(NV_FORMAT_P016);
+    }
+
+    if (imgFourcc == DRM_FORMAT_ARGB8888 || imgFourcc == VA_FOURCC_ARGB) {
+        return egl_getFormatInfoByEnum(NV_FORMAT_ARGB);
+    }
+
+    if (imgFourcc == DRM_FORMAT_YUV444 || imgFourcc == VA_FOURCC_444P) {
+        return egl_getFormatInfoByEnum(NV_FORMAT_444P);
+    }
+
+#if VA_CHECK_VERSION(1, 20, 0)
+    if (imgFourcc == VA_FOURCC_Q416) {
+        return egl_getFormatInfoByEnum(NV_FORMAT_Q416);
+    }
+#endif
+
+    return NULL;
+}
+
 static bool egl_fillExportDescriptor(NVDriver *drv, NVSurface *surface, VADRMPRIMESurfaceDescriptor *desc) {
+    (void)drv;
     BackingImage *img = surface->backingImage;
+    const NVFormatInfo *fmtInfo = egl_getFormatInfoForBackingImage(img);
+    if (fmtInfo == NULL) {
+        LOG("unable to map backing image fourcc=0x%x to export format", img->fourcc);
+        return false;
+    }
 
-    nvBackingImageStoreSurfaceColorMetadata(img, surface);
-
-    int bpp = img->fourcc == DRM_FORMAT_NV12 ? 1 : 2;
-
-    //TODO only support 420 images (either NV12, P010 or P012)
-    desc->fourcc = img->fourcc;
+    desc->fourcc = fmtInfo->vaFormat.fourcc;
     desc->width = img->width;
     desc->height = img->height;
-    desc->num_layers = 2;
-    desc->num_objects = 2;
+    desc->num_layers = fmtInfo->numPlanes;
+    desc->num_objects = fmtInfo->numPlanes;
 
-    desc->objects[0].fd = dup(img->fds[0]);
-    desc->objects[0].size = img->width * img->height * bpp;
-    desc->objects[0].drm_format_modifier = img->mods[0];
+    int exportedFds[ARRAY_SIZE(desc->objects)];
+    for (uint32_t i = 0; i < ARRAY_SIZE(exportedFds); i++) {
+        exportedFds[i] = -1;
+        desc->objects[i].fd = -1;
+    }
 
-    desc->objects[1].fd = dup(img->fds[1]);
-    desc->objects[1].size = img->width * (img->height >> 1) * bpp;
-    desc->objects[1].drm_format_modifier = img->mods[1];
+    uint32_t exportedObjects = 0;
+    for (uint32_t i = 0; i < fmtInfo->numPlanes; i++) {
+        const NVFormatPlane *plane = &fmtInfo->plane[i];
+        const uint32_t planeHeight = img->height >> plane->ss.y;
+        const uint64_t minPlaneSize =
+            (uint64_t)img->offsets[i] + ((uint64_t)img->strides[i] * planeHeight);
+        uint64_t objectSize = img->size[i];
+        if (objectSize < minPlaneSize) {
+            objectSize = minPlaneSize;
+        }
+        if (objectSize > UINT32_MAX) {
+            objectSize = UINT32_MAX;
+        }
 
-    desc->layers[0].drm_format = img->fourcc == DRM_FORMAT_NV12 ? DRM_FORMAT_R8 : DRM_FORMAT_R16;
-    desc->layers[0].num_planes = 1;
-    desc->layers[0].object_index[0] = 0;
-    desc->layers[0].offset[0] = img->offsets[0];
-    desc->layers[0].pitch[0] = img->strides[0];
+        if (img->fds[i] < 0) {
+            LOG("cannot export plane=%u: invalid source fd=%d", i, img->fds[i]);
+            goto fail;
+        }
+        const int exportedFd = dup(img->fds[i]);
+        if (exportedFd < 0) {
+            LOG(
+                "failed to duplicate export fd plane=%u src_fd=%d errno=%d",
+                i,
+                img->fds[i],
+                errno
+            );
+            goto fail;
+        }
+        exportedFds[i] = exportedFd;
+        desc->objects[i].size = (uint32_t)objectSize;
+        desc->objects[i].drm_format_modifier = img->mods[i];
+        exportedObjects++;
 
-    desc->layers[1].drm_format = img->fourcc == DRM_FORMAT_NV12 ? DRM_FORMAT_RG88 : DRM_FORMAT_RG1616;
-    desc->layers[1].num_planes = 1;
-    desc->layers[1].object_index[0] = 1;
-    desc->layers[1].offset[0] = img->offsets[1];
-    desc->layers[1].pitch[0] = img->strides[1];
+        desc->layers[i].drm_format = plane->fourcc;
+        desc->layers[i].num_planes = 1;
+        desc->layers[i].object_index[0] = i;
+        desc->layers[i].offset[0] = img->offsets[i];
+        desc->layers[i].pitch[0] = img->strides[i];
+    }
+
+    for (uint32_t i = 0; i < exportedObjects; i++) {
+        desc->objects[i].fd = exportedFds[i];
+        exportedFds[i] = -1;
+    }
 
     return true;
+
+fail:
+    for (uint32_t i = 0; i < exportedObjects; i++) {
+        if (exportedFds[i] >= 0) {
+            backendCloseFd(exportedFds[i], "egl_export_descriptor_fail");
+            exportedFds[i] = -1;
+        }
+    }
+    desc->num_objects = 0;
+    desc->num_layers = 0;
+    return false;
 }
 
 const NVBackend EGL_BACKEND = {
@@ -646,6 +989,7 @@ const NVBackend EGL_BACKEND = {
     .initExporter = egl_initExporter,
     .releaseExporter = egl_releaseExporter,
     .exportCudaPtr = egl_exportCudaPtr,
+    .importExternalSurface = egl_importExternalSurface,
     .detachBackingImageFromSurface = egl_detachBackingImageFromSurface,
     .realiseSurface = egl_realiseSurface,
     .fillExportDescriptor = egl_fillExportDescriptor,
