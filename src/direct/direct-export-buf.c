@@ -96,10 +96,7 @@ static bool import_to_cuda(NVDriver *drv, NVDriverImage *image, int bpc, int cha
         return false;
     }
 
-    //For some reason, this close *must* be *here*, otherwise we will get random visual glitches.
-    close(image->nvFd2);
     image->nvFd = 0;
-    image->nvFd2 = 0;
 
     CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC mipmapArrayDesc = {
         .arrayDesc = {
@@ -671,18 +668,13 @@ static BackingImage *direct_allocateBackingImage_perPlane(NVDriver *drv, NVSurfa
     backingImage->format = nvFormatForSurface(surface);
     const NVFormatInfo *fmtInfo = &formatsInfo[backingImage->format];
 
-    // Reuse the layout purely to obtain each plane's block height and pitch/aligned
-    // size; the packed offsets it returns are ignored (each plane is offset 0 in its
-    // own buffer). Pass unifyBlockHeight=false: each plane is its own dma-buf object
-    // with its own modifier, so it keeps its natural per-plane block height and
-    // matches what the decoder produced (see calculate_unified_image_layout).
     calculate_unified_image_layout(&drv->driverContext, driverImages, surface->width, surface->height,
-                                   fmtInfo->bppc, fmtInfo->numPlanes, fmtInfo->plane, false);
+                                   fmtInfo->bppc, fmtInfo->numPlanes, fmtInfo->plane);
     LOG_DEBUG("Allocating per-plane BackingImage: %p %ux%u", backingImage, surface->width, surface->height);
 
     for (uint32_t i = 0; i < fmtInfo->numPlanes; i++) {
-        int memFd = -1, memFd2 = -1, drmFd = -1;
-        if (!alloc_buffer(&drv->driverContext, driverImages[i].memorySize, &driverImages[i], &memFd, &memFd2, &drmFd)) {
+        int memFd = -1, drmFd = -1;
+        if (!alloc_buffer(&drv->driverContext, driverImages[i].memorySize, &driverImages[i], &memFd, &drmFd)) {
             goto fail;
         }
 
@@ -694,27 +686,24 @@ static BackingImage *direct_allocateBackingImage_perPlane(NVDriver *drv, NVSurfa
         };
         if (CHECK_CUDA_RESULT(drv->cu->cuImportExternalMemory(&backingImage->cudaImages[i].extMem, &extMemDesc))) {
             // memFd was consumed (and closed) by libcuda, even on failure.
-            close(memFd2);
+            //close(memFd2);
             close(drmFd);
             goto fail;
         }
         // memFd is now owned by CUDA; memFd2 must be closed here (see import_to_cuda).
-        close(memFd2);
+        //close(memFd2);
         backingImage->fds[i] = drmFd;
         cacheBackingImageFdStat(backingImage, (int) i);
 
-        // Create the array at the plane's natural height. Each plane is its own object
-        // carrying its own modifier, and calculate_unified_image_layout (called with
-        // unifyBlockHeight=false) already advertised each plane's per-plane block height.
-        // Handing CUDA the natural height makes it derive that same per-plane block, so
-        // the array tiling matches the modifier. (Rounding up to the shared max block --
-        // as the single-buffer path must -- would instead make CUDA pick the larger block
-        // and disagree with the per-plane modifier -> the importer detiles wrong -> green
-        // chroma, e.g. NV12 chroma at a 256x144 coded height.)
+        // EGL clamps the advertised block to the plane's next power-of-two GOB height.
+        uint32_t blockHeight = 8U << driverImages[i].log2GobsPerBlockY;
+        while (blockHeight > 8U && blockHeight / 2U >= driverImages[i].height) {
+            blockHeight /= 2U;
+        }
         CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC mipmapArrayDesc = {
             .arrayDesc = {
                 .Width = driverImages[i].width,
-                .Height = driverImages[i].height,
+                .Height = driverImages[i].height > blockHeight ? driverImages[i].height : blockHeight,
                 .Depth = 0,
                 .Format = fmtInfo->bppc == 1 ? CU_AD_FORMAT_UNSIGNED_INT8 : CU_AD_FORMAT_UNSIGNED_INT16,
                 .NumChannels = fmtInfo->plane[i].channelCount,
@@ -768,19 +757,16 @@ static BackingImage *direct_allocateBackingImage_single(NVDriver *drv, NVSurface
 
     const NVFormatInfo *fmtInfo = &formatsInfo[backingImage->format];
 
-    // Pass unifyBlockHeight=true: all planes are packed into one shared buffer under a
-    // single DRM modifier, so they must agree on one (largest) block height.
     backingImage->totalSize = calculate_unified_image_layout(&drv->driverContext, driverImages, surface->width, surface->height,
-                                                             fmtInfo->bppc, fmtInfo->numPlanes, fmtInfo->plane, true);
+                                                             fmtInfo->bppc, fmtInfo->numPlanes, fmtInfo->plane);
     LOG_DEBUG("Allocating single BackingImage: %p %ux%u = %u bytes", backingImage, surface->width, surface->height, backingImage->totalSize);
 
     int memFd = -1;
-    int memFd2 = -1;
     int drmFd = -1;
-    if (!alloc_buffer(&drv->driverContext, backingImage->totalSize, driverImages, &memFd, &memFd2, &drmFd)) {
+    if (!alloc_buffer(&drv->driverContext, backingImage->totalSize, driverImages, &memFd, &drmFd)) {
         goto fail;
     }
-    LOG_DEBUG("Allocate single Buffer: %d %d %d", memFd, memFd2, drmFd);
+    LOG_DEBUG("Allocate single Buffer: %d %d", memFd, drmFd);
 
     const CUDA_EXTERNAL_MEMORY_HANDLE_DESC extMemDesc = {
         .type      = CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD,
@@ -795,9 +781,7 @@ static BackingImage *direct_allocateBackingImage_single(NVDriver *drv, NVSurface
         goto fail;
     }
 
-    close(memFd2);
     memFd = -1;
-    memFd2 = -1;
 
     for (uint32_t i = 0; i < fmtInfo->numPlanes; i++) {
         // The single buffer is exported under one DRM modifier that carries a
@@ -854,9 +838,6 @@ static BackingImage *direct_allocateBackingImage_single(NVDriver *drv, NVSurface
 fail:
     if (memFd >= 0) {
         close(memFd);
-    }
-    if (memFd2 >= 0) {
-        close(memFd2);
     }
     if (drmFd >= 0) {
         close(drmFd);
@@ -934,9 +915,6 @@ bail:
     for (uint32_t i = 0; i < fmtInfo->numPlanes; i++) {
         if (driverImages[i].nvFd != 0) {
             close(driverImages[i].nvFd);
-        }
-        if (driverImages[i].nvFd2 != 0) {
-            close(driverImages[i].nvFd2);
         }
         if (driverImages[i].drmFd != 0) {
             close(driverImages[i].drmFd);
@@ -1039,8 +1017,15 @@ static void direct_detachBackingImageFromSurface(NVDriver *drv, NVSurface *surfa
     }
 
     if (surface->backingImage->isExternalBuffer || surface->backingImage->borrowedCudaResources) {
+        const bool wasBorrowed = surface->backingImage->borrowedBackingImage != NULL;
         destroyBackingImage(drv, surface->backingImage);
         surface->backingImage = NULL;
+        // Releasing a borrowed surface decrements the underlying backing image's
+        // borrowCount and closes its duplicated dma-buf FDs, which can make
+        // previously pinned detached images eligible for reclamation.
+        if (wasBorrowed) {
+            pruneDetachedBackingImagesToLimits(drv);
+        }
         return;
     }
 
@@ -1155,6 +1140,9 @@ static bool direct_realiseSurface(NVDriver *drv, NVSurface *surface) {
     pthread_mutex_lock(&surface->mutex);
     //check again to see if it's just been created
     if (surface->backingImage == NULL) {
+        // Reclaim any detached backing images whose clients have closed their
+        // dma-buf references since the last detach before allocating more VRAM.
+        pruneDetachedBackingImagesToLimits(drv);
         //try to find a free surface
         BackingImage *img = direct_allocateBackingImage(drv, surface);
         if (img == NULL) {
@@ -1302,5 +1290,6 @@ const NVBackend DIRECT_BACKEND = {
     .detachBackingImageFromSurface = direct_detachBackingImageFromSurface,
     .realiseSurface = direct_realiseSurface,
     .fillExportDescriptor = direct_fillExportDescriptor,
-    .destroyAllBackingImage = direct_destroyAllBackingImage
+    .destroyAllBackingImage = direct_destroyAllBackingImage,
+    .pruneDetachedBackingImages = pruneDetachedBackingImagesToLimits
 };
