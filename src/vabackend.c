@@ -779,6 +779,19 @@ static bool acquirePictureIdxLocked(NVDriver *drv, NVContext *nvCtx, NVSurface *
     return true;
 }
 
+// Gives a picture index on nvCtx to a surface the decoder writes to that was
+// never a render target, so nvBeginPicture never gave it one.
+bool nvAcquirePictureIdx(NVContext *nvCtx, NVSurface *surface) {
+    NVDriver *drv = nvCtx->drv;
+    pthread_mutex_lock(&drv->objectCreationMutex);
+    bool acquired = surface->pictureIdx >= 0 || acquirePictureIdxLocked(drv, nvCtx, surface);
+    if (acquired) {
+        touchPictureIdx(drv, surface);
+    }
+    pthread_mutex_unlock(&drv->objectCreationMutex);
+    return acquired;
+}
+
 static void waitSurfaceResolved(NVSurface *surface);
 
 static cudaVideoCodec vaToCuCodec(VAProfile profile) {
