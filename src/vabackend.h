@@ -90,6 +90,9 @@ typedef struct
     pthread_mutex_t         mutex;
     pthread_cond_t          cond;
     bool                    decodeFailed;
+    // Set once the surface has been handed out as a dma-buf. The client can
+    // then read the frame without a driver call that would wait for it.
+    atomic_bool             exported;
 } NVSurface;
 
 typedef enum
@@ -361,6 +364,7 @@ extern const NVFormatInfo formatsInfo[];
 void appendBuffer(AppendableBuffer *ab, const void *buf, uint64_t size);
 int pictureIdxFromSurfaceId(NVDriver *ctx, VASurfaceID surf);
 NVSurface* nvSurfaceFromSurfaceId(NVDriver *drv, VASurfaceID surf);
+bool nvAcquirePictureIdx(NVContext *nvCtx, NVSurface *surface);
 const char *nvColorStandardName(VAProcColorStandardType colorStandard);
 VAProcColorStandardType nvColorStandardFromMatrixCoefficients(uint8_t matrixCoefficients);
 void nvSurfaceResetColorMetadata(NVSurface *surface);

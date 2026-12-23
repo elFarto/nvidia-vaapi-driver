@@ -84,6 +84,7 @@ static FILE *LOG_OUTPUT;
 static FILE *STATS_OUTPUT;
 static bool LOG_DEBUG_ENABLED;
 static bool SINGLE_BUFFER_FORCED;
+static bool WAIT_ON_END_PICTURE;
 
 // Destination for the statistics dump: the dedicated stats log if one was opened
 // (NVD_STATS_LOG), otherwise the regular log stream. Used by the stats subsystem.
@@ -243,6 +244,8 @@ static void init() {
     // Global toggle read once here (like every other NVD_* env) instead of via a
     // getenv on each surface allocation in the direct backend.
     SINGLE_BUFFER_FORCED = getenv("NVD_SINGLE_BUFFER") != NULL;
+    char *nvdWaitOnEndPicture = getenv("NVD_WAIT_ON_END_PICTURE");
+    WAIT_ON_END_PICTURE = nvdWaitOnEndPicture != NULL && strcmp(nvdWaitOnEndPicture, "0") != 0;
     char *nvdStats = getenv("NVD_STATS");
     if (nvdStats != NULL && strcmp(nvdStats, "0") != 0) {
         char *nvdStatsLog = getenv("NVD_STATS_LOG");
@@ -777,6 +780,19 @@ static bool acquirePictureIdxLocked(NVDriver *drv, NVContext *nvCtx, NVSurface *
     surface->pictureIdx = idx;
     touchPictureIdx(drv, surface);
     return true;
+}
+
+// Gives a picture index on nvCtx to a surface the decoder writes to that was
+// never a render target, so nvBeginPicture never gave it one.
+bool nvAcquirePictureIdx(NVContext *nvCtx, NVSurface *surface) {
+    NVDriver *drv = nvCtx->drv;
+    pthread_mutex_lock(&drv->objectCreationMutex);
+    bool acquired = surface->pictureIdx >= 0 || acquirePictureIdxLocked(drv, nvCtx, surface);
+    if (acquired) {
+        touchPictureIdx(drv, surface);
+    }
+    pthread_mutex_unlock(&drv->objectCreationMutex);
+    return acquired;
 }
 
 static void waitSurfaceResolved(NVSurface *surface);
@@ -3647,6 +3663,18 @@ static VAStatus nvEndPicture(
     //Wake up the resolve thread
     pthread_cond_signal(&nvCtx->resolveCondition);
 
+    // Clients are expected to call vaSyncSurface before using a frame. Chrome
+    // imports the exported dma-buf once and never does, so when it shows a frame
+    // right after decoding it, as when stepping through a paused video, it can
+    // sample the surface's previous frame. The dma-buf carries no fence, and
+    // NVIDIA's GL would not wait on one anyway. NVD_WAIT_ON_END_PICTURE works
+    // around that by returning only once the resolve thread is done with the
+    // frame. It is opt-in because it costs decode throughput, and limited to
+    // exported surfaces because every other way to read a frame already waits.
+    if (WAIT_ON_END_PICTURE && atomic_load(&surface->exported)) {
+        waitSurfaceResolved(surface);
+    }
+
     endDecodeCall(drv, nvCtx);
     return status;
 }
@@ -4427,6 +4455,8 @@ static VAStatus nvExportSurfaceHandle(
     }
 
     //LOG("Exporting surface: %d (%p)", surface->pictureIdx, surface);
+
+    atomic_store(&surface->exported, true);
 
     waitSurfaceResolved(surface);
 
