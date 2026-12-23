@@ -367,6 +367,7 @@ extern const NVFormatInfo formatsInfo[];
 void appendBuffer(AppendableBuffer *ab, const void *buf, uint64_t size);
 int pictureIdxFromSurfaceId(NVDriver *ctx, VASurfaceID surf);
 NVSurface* nvSurfaceFromSurfaceId(NVDriver *drv, VASurfaceID surf);
+bool nvAcquirePictureIdx(NVContext *nvCtx, NVSurface *surface);
 const char *nvColorStandardName(VAProcColorStandardType colorStandard);
 VAProcColorStandardType nvColorStandardFromMatrixCoefficients(uint8_t matrixCoefficients);
 void nvSurfaceResetColorMetadata(NVSurface *surface);
