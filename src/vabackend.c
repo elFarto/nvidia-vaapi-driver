@@ -3361,7 +3361,7 @@ static VAStatus nvBeginPicture(
         //marked resolving for its new picture, so drain the queue now and stop using
         //it as the marker. Only contexts that request a display area need this, which
         //keeps it off the second field of a field-coded frame.
-        waitSurfaceResolved(surface);
+        waitSurfaceResolved(drv, surface);
         nvCtx->lastQueuedSurface = NULL;
     }
     setSurfaceResolving(surface, true);
@@ -3693,7 +3693,7 @@ static VAStatus nvEndPicture(
     // frame. It is opt-in because it costs decode throughput, and limited to
     // exported surfaces because every other way to read a frame already waits.
     if (WAIT_ON_END_PICTURE && atomic_load(&surface->exported)) {
-        waitSurfaceResolved(surface);
+        waitSurfaceResolved(drv, surface);
     }
 
     endDecodeCall(drv, nvCtx);
