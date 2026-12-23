@@ -1,4 +1,5 @@
 #include "vabackend.h"
+#include <string.h>
 
 /* Size of the VP8 "uncompressed data chunk" that the client keeps out of the
  * slice data buffer and instead describes through the picture parameter
@@ -91,12 +92,24 @@ static void copyVP8SliceData(NVContext *ctx, NVBuffer* buf, CUVIDPICPARAMS *picP
     {
         VASliceParameterBufferVP8 *sliceParams = &((VASliceParameterBufferVP8*) ctx->lastSliceParams)[i];
 
+        // Chromium includes the header in slice_data_size but sets
+        // slice_data_offset to the first partition.
+        uint32_t payloadSize = sliceParams->slice_data_size;
+        if (ctx->lastSliceParamsCount == 1 &&
+            sliceParams->slice_data_flag == VA_SLICE_DATA_FLAG_ALL &&
+            sliceParams->slice_data_offset == headerSize &&
+            payloadSize == buf->size && payloadSize > headerSize &&
+            buf->ptr != NULL &&
+            memcmp(buf->ptr, frameTag, headerSize) == 0) {
+            payloadSize -= (uint32_t) headerSize;
+        }
+
         // Only ever read inside the buffer the client gave us: reading before
         // the buffer (which this driver used to do to recover the frame header)
         // returned unrelated memory and made every frame decode to garbage.
-        if ((uint64_t) sliceParams->slice_data_offset + sliceParams->slice_data_size > buf->size) {
+        if ((uint64_t) sliceParams->slice_data_offset + payloadSize > buf->size) {
             LOG("VP8 slice %u out of bounds (offset %u + size %u > buffer size %zu)",
-                i, sliceParams->slice_data_offset, sliceParams->slice_data_size, buf->size);
+                i, sliceParams->slice_data_offset, payloadSize, buf->size);
             picParams->nBitstreamDataLen = 0;
             ctx->bitstreamBuffer.size = 0;
             ctx->sliceOffsets.size = 0;
@@ -107,8 +120,8 @@ static void copyVP8SliceData(NVContext *ctx, NVBuffer* buf, CUVIDPICPARAMS *picP
         appendBuffer(&ctx->sliceOffsets, &offset, sizeof(offset));
         appendBuffer(&ctx->bitstreamBuffer, frameTag, headerSize);
         appendBuffer(&ctx->bitstreamBuffer, PTROFF(buf->ptr, sliceParams->slice_data_offset),
-                     sliceParams->slice_data_size);
-        picParams->nBitstreamDataLen += headerSize + sliceParams->slice_data_size;
+                     payloadSize);
+        picParams->nBitstreamDataLen += headerSize + payloadSize;
     }
 }
 
