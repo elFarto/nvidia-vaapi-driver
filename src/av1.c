@@ -359,19 +359,21 @@ static void copyAV1PicParam(NVContext *ctx, NVBuffer* buffer, CUVIDPICPARAMS *pi
         NVSurface *display = nvSurfaceFromSurfaceId(ctx->drv, buf->current_display_picture);
         // Film grain decodes the clean frame into the render target (kept as a
         // reference) and writes the grain-applied frame to a separate display
-        // surface. That only works if the display surface is a distinct surface
-        // with a valid decoder picture index; otherwise redirecting would either
-        // pass CurrPicIdx=-1 (decode failure) or make the grained output alias
-        // the reference frame. In those cases decode normally into the render
-        // target instead.
-        if (display != NULL && display != ctx->renderTarget && display->pictureIdx >= 0) {
-            ctx->displayTarget = display;
-            picParams->CurrPicIdx = display->pictureIdx;
-            pps->decodePicIdx = ctx->renderTarget->pictureIdx;
-        } else if (display == NULL) {
+        // surface, which has usually never been a render target and so needs a
+        // picture index of its own. If the display surface is the render target,
+        // redirecting would make the grained output alias the reference frame,
+        // so decode in place. If no index is free, decode in place too; the
+        // display surface is then left unwritten.
+        if (display == NULL) {
             LOG("AV1 film grain requested without a valid display surface: %u", buf->current_display_picture);
-        } else if (display->pictureIdx < 0) {
-            LOG("AV1 film grain display surface %u has no picture index yet, decoding in place", buf->current_display_picture);
+        } else if (display != ctx->renderTarget) {
+            if (nvAcquirePictureIdx(ctx, display)) {
+                ctx->displayTarget = display;
+                picParams->CurrPicIdx = display->pictureIdx;
+                pps->decodePicIdx = ctx->renderTarget->pictureIdx;
+            } else {
+                LOG("No free picture index for AV1 film grain display surface %u, it will not be written", buf->current_display_picture);
+            }
         }
     }
 

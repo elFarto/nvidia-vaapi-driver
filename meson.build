@@ -106,6 +106,20 @@ if ffmpeg_prog.found()
         },
     )
 
+    # AV1 with film grain, which writes the grained frame to a second surface.
+    # Compares a hardware decode against libdav1d; skips itself without
+    # SVT-AV1 or dav1d, or if the encoder added no grain.
+    test(
+        'av1_film_grain',
+        find_program('tests/test_av1_film_grain.sh'),
+        timeout : 120,
+        env : {
+            'LIBVA_DRIVER_NAME': 'nvidia',
+            'LIBVA_DRIVERS_PATH': meson.project_build_root(),
+            'LD_LIBRARY_PATH': meson.project_build_root(),
+        },
+    )
+
     # Decoding into more than 32 distinct surfaces, which NVDEC can't address
     # at once, so picture indices have to be reused (#397). Compares a hardware
     # decode against FFmpeg's software decoder; skips itself without libx264.
