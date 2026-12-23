@@ -3334,6 +3334,15 @@ static VAStatus nvBeginPicture(
     touchPictureIdx(drv, surface);
     surface->contextId = context;
     pthread_mutex_unlock(&drv->objectCreationMutex);
+    if (nvCtx->requestedDisplayWidth != 0 && surface == nvCtx->lastQueuedSurface) {
+        //Before a display area change, EndPicture waits on lastQueuedSurface to drain
+        //the resolve queue, which is resolved in order. This surface is about to be
+        //marked resolving for its new picture, so drain the queue now and stop using
+        //it as the marker. Only contexts that request a display area need this, which
+        //keeps it off the second field of a field-coded frame.
+        waitSurfaceResolved(surface);
+        nvCtx->lastQueuedSurface = NULL;
+    }
     setSurfaceResolving(surface, true);
 
     memset(&nvCtx->pPicParams, 0, sizeof(CUVIDPICPARAMS));

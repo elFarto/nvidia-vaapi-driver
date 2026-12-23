@@ -106,6 +106,20 @@ if ffmpeg_prog.found()
         },
     )
 
+    # AV1 frames that change size between frames, decoded by a client that
+    # releases each frame at once, as the ffmpeg CLI does. Skips itself
+    # without SVT-AV1 or dav1d.
+    test(
+        'av1_resize_hang',
+        find_program('tests/test_av1_resize_hang.sh'),
+        timeout : 120,
+        env : {
+            'LIBVA_DRIVER_NAME': 'nvidia',
+            'LIBVA_DRIVERS_PATH': meson.project_build_root(),
+            'LD_LIBRARY_PATH': meson.project_build_root(),
+        },
+    )
+
     # AV1 with film grain, which writes the grained frame to a second surface.
     # Compares a hardware decode against libdav1d; skips itself without
     # SVT-AV1 or dav1d, or if the encoder added no grain.
