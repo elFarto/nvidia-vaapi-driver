@@ -234,7 +234,9 @@ static void copyAV1PicParam(NVContext *ctx, NVBuffer* buffer, CUVIDPICPARAMS *pi
 
     //we'll need this value in a future frame
     ctx->renderTarget->order_hint = pps->frame_offset;
-    ctx->renderTarget->av1FrameWidth = pps->width;
+    //the width before superres scales it up: motion vectors are only projected
+    //from references whose coded size matches the current frame's
+    ctx->renderTarget->av1FrameWidth = av1_frame_width(buf);
     ctx->renderTarget->av1FrameHeight = pps->height;
 
     if (pps->skip_mode) {
