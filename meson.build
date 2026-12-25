@@ -134,6 +134,20 @@ if ffmpeg_prog.found()
         },
     )
 
+    # AV1 frames split into several tile groups, each sent as its own slice
+    # data buffer. Compares a hardware decode against libdav1d; skips itself
+    # without libaom or dav1d, or if the encoder wrote one tile group per frame.
+    test(
+        'av1_tile_groups',
+        find_program('tests/test_av1_tile_groups.sh'),
+        timeout : 120,
+        env : {
+            'LIBVA_DRIVER_NAME': 'nvidia',
+            'LIBVA_DRIVERS_PATH': meson.project_build_root(),
+            'LD_LIBRARY_PATH': meson.project_build_root(),
+        },
+    )
+
     # Decoding into more than 32 distinct surfaces, which NVDEC can't address
     # at once, so picture indices have to be reused (#397). Compares a hardware
     # decode against FFmpeg's software decoder; skips itself without libx264.

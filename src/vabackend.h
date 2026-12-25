@@ -251,6 +251,7 @@ typedef struct _NVContext
     uint32_t            av1TileMinOffset;
     uint32_t            av1TileMaxEnd;
     bool                av1BitstreamCompacted;
+    bool                av1ParamsBeforeData;
     /* AV1 frames may be coded smaller than the sequence maximum the context was
      * created with (frame_size_override_flag). NVDEC scales the decoded frame
      * to fill the decoder's display area, so the display area has to follow

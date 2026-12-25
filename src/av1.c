@@ -226,6 +226,7 @@ static void copyAV1PicParam(NVContext *ctx, NVBuffer* buffer, CUVIDPICPARAMS *pi
     ctx->av1TileMinOffset = UINT32_MAX;
     ctx->av1TileMaxEnd = 0;
     ctx->av1BitstreamCompacted = false;
+    ctx->av1ParamsBeforeData = false;
 
     pps->cdef_damping_minus_3 = buf->cdef_damping_minus_3;
     pps->cdef_bits = buf->cdef_bits;
@@ -586,7 +587,12 @@ static void copyAV1SliceParam(NVContext *ctx, NVBuffer* buf, CUVIDPICPARAMS *pic
     ctx->lastSliceParamsCount = buf->elements;
 
     const VASliceParameterBufferAV1 *sliceParams = (const VASliceParameterBufferAV1*) buf->ptr;
-    if (ctx->bitstreamBuffer.size > 0 && sliceParams != NULL) {
+    if (ctx->bitstreamBuffer.size == 0) {
+        // Clients that send parameters first repeat the (parameters, data) pair
+        // for each tile group, so the order is only visible on the first one.
+        ctx->av1ParamsBeforeData = true;
+    }
+    if (!ctx->av1ParamsBeforeData && sliceParams != NULL) {
         // Chromium submits AV1 slice data before per-tile slice parameters.
         setAV1SliceOffsets(ctx, picParams, sliceParams, buf->elements, 0);
         ctx->lastSliceParams = NULL;
