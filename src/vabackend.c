@@ -3786,6 +3786,17 @@ static VAStatus nvQueryImageFormats(
     return VA_STATUS_SUCCESS;
 }
 
+// Subsampled planes round up, so an odd-sized image keeps its last chroma column and row.
+static uint32_t imagePlanePitch(const NVFormatInfo *fmtInfo, uint32_t plane, uint32_t width) {
+    const NVFormatPlane *p = &fmtInfo->plane[plane];
+    return ((width + (1U << p->ss.x) - 1U) >> p->ss.x) * fmtInfo->bppc * p->channelCount;
+}
+
+static uint32_t imagePlaneHeight(const NVFormatInfo *fmtInfo, uint32_t plane, uint32_t height) {
+    const NVFormatPlane *p = &fmtInfo->plane[plane];
+    return (height + (1U << p->ss.y) - 1U) >> p->ss.y;
+}
+
 static VAStatus nvCreateImage(
         VADriverContextP ctx,
         VAImageFormat *format,
@@ -3797,7 +3808,6 @@ static VAStatus nvCreateImage(
     NVDriver *drv = (NVDriver*) ctx->pDriverData;
     NVFormat nvFormat = nvFormatFromVaFormat(format->fourcc);
     const NVFormatInfo *fmtInfo = &formatsInfo[nvFormat];
-    const NVFormatPlane *p = fmtInfo->plane;
 
     if (nvFormat == NV_FORMAT_NONE) {
         return VA_STATUS_ERROR_INVALID_IMAGE_FORMAT;
@@ -3820,7 +3830,7 @@ static VAStatus nvCreateImage(
     imageBuffer->bufferType = VAImageBufferType;
     imageBuffer->size = 0;
     for (uint32_t i = 0; i < fmtInfo->numPlanes; i++) {
-        imageBuffer->size += ((width * height) >> (p[i].ss.x + p[i].ss.y)) * fmtInfo->bppc * p[i].channelCount;
+        imageBuffer->size += imagePlanePitch(fmtInfo, i, width) * imagePlaneHeight(fmtInfo, i, height);
     }
     imageBuffer->elements = 1;
     imageBuffer->ptr = memalign(16, imageBuffer->size);
@@ -3845,15 +3855,16 @@ static VAStatus nvCreateImage(
      * Each plane may have a different pitch. Maximum 3 planes for planar formats
      */
     for (uint32_t i = 0; i < 3; i++) {
-        image->pitches[i] = i < fmtInfo->numPlanes ? (width >> p[i].ss.x) * fmtInfo->bppc * p[i].channelCount : 0;
+        image->pitches[i] = i < fmtInfo->numPlanes ? imagePlanePitch(fmtInfo, i, width) : 0;
     }
     /*
      * An array indicating the byte offset from the beginning of the image data
      * to the start of each plane.
      */
     image->offsets[0] = 0;
-    image->offsets[1] = image->offsets[0] + ((width * height) >> (p[0].ss.x + p[0].ss.y)) * fmtInfo->bppc * p[0].channelCount;
-    image->offsets[2] = image->offsets[1] + ((width * height) >> (p[1].ss.x + p[1].ss.y)) * fmtInfo->bppc * p[1].channelCount;
+    for (uint32_t i = 1; i < 3; i++) {
+        image->offsets[i] = image->offsets[i - 1] + imagePlanePitch(fmtInfo, i - 1, width) * imagePlaneHeight(fmtInfo, i - 1, height);
+    }
 
     return VA_STATUS_SUCCESS;
 }
@@ -3954,7 +3965,7 @@ static VAStatus nvGetImage(
 
     CHECK_CUDA_RESULT_RETURN(cu->cuCtxPushCurrent(drv->cudaContext), VA_STATUS_ERROR_OPERATION_FAILED);
     for (uint32_t i = 0; i < fmtInfo->numPlanes; i++) {
-        const NVFormatPlane *p = &fmtInfo->plane[i];
+        const uint32_t pitch = imagePlanePitch(fmtInfo, i, imageObj->width);
         CUDA_MEMCPY2D memcpy2d = {
         .srcXInBytes = 0, .srcY = 0,
         .srcMemoryType = CU_MEMORYTYPE_ARRAY,
@@ -3963,10 +3974,10 @@ static VAStatus nvGetImage(
         .dstXInBytes = 0, .dstY = 0,
         .dstMemoryType = CU_MEMORYTYPE_HOST,
         .dstHost = (char *)imageObj->imageBuffer->ptr + offset,
-        .dstPitch = (width >> p->ss.x) * fmtInfo->bppc * p->channelCount,
+        .dstPitch = pitch,
 
-        .WidthInBytes = (width >> p->ss.x) * fmtInfo->bppc * p->channelCount,
-        .Height = height >> p->ss.y
+        .WidthInBytes = imagePlanePitch(fmtInfo, i, width),
+        .Height = imagePlaneHeight(fmtInfo, i, height)
         };
 
         CUresult result = cu->cuMemcpy2D(&memcpy2d);
@@ -3974,7 +3985,7 @@ static VAStatus nvGetImage(
             LOG("cuMemcpy2D failed: %d", result);
             return VA_STATUS_ERROR_DECODING_ERROR;
         }
-        offset += ((width * height) >> (p->ss.x + p->ss.y)) * fmtInfo->bppc * p->channelCount;
+        offset += pitch * imagePlaneHeight(fmtInfo, i, imageObj->height);
     }
     CHECK_CUDA_RESULT_RETURN(cu->cuCtxPopCurrent(NULL), VA_STATUS_ERROR_OPERATION_FAILED);
 
