@@ -1110,6 +1110,9 @@ void destroyBackingImage(NVDriver *drv, BackingImage *img) {
     }
 
     if (img->syncInitialized) {
+        if (img->writesDone != NULL) {
+            CHECK_CUDA_RESULT(drv->cu->cuEventDestroy(img->writesDone));
+        }
         pthread_cond_destroy(&img->cond);
         pthread_mutex_destroy(&img->mutex);
     }
@@ -1568,6 +1571,11 @@ static bool copyFrameToSurface(NVDriver *drv, CUdeviceptr ptr, NVSurface *surfac
     }
 
     free(stagingPlane);
+
+    //the host-staging path above is already synchronous
+    if (surface->backingImage->externalMapping == NULL) {
+        nvSurfaceRecordWrites(drv, surface);
+    }
 
     //notify anyone waiting for us to be resolved
     pthread_mutex_lock(&surface->mutex);

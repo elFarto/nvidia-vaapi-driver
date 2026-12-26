@@ -170,6 +170,7 @@ Environment variables used to control the behavior of this library.
 | `NVD_MAX_DETACHED_BACKING_IMAGE_BYTES` | Target upper bound (in bytes) on the size of the detached backing-image cache used by the direct backend to recycle decode surfaces across stream switches. Lower this on low-VRAM GPUs to reduce memory usage at the cost of more re-allocation when streams change. Set to `0` to reclaim every eligible detached image. Default: scales with the GPU — total VRAM / 64 (~1.6%), clamped to 64 MiB–512 MiB; falls back to `134217728` (128 MiB) if the VRAM size cannot be queried. |
 | `NVD_MAX_DETACHED_BACKING_IMAGES` | Target upper bound on the number of cached detached backing images. Set to `0` to reclaim every eligible detached image. Default: `16`. |
 | `NVD_SINGLE_BUFFER` | Set to `1` to make all planes share one DRM modifier, avoiding Chromium's modifier CHECK on small YUV surfaces (see [#474](https://github.com/elFarto/nvidia-vaapi-driver/issues/474)). Keep this setting local to the browser: per-plane importers such as mpv and GStreamer can misinterpret the shared-buffer layout. |
+| `NVD_WAIT_ON_END_PICTURE` | Set to `1` to make `vaEndPicture` wait until the decoded frame has been resolved, for surfaces that have been exported. Works around clients that don't call `vaSyncSurface` before using a frame, such as Chromium based browsers (see [#475](https://github.com/elFarto/nvidia-vaapi-driver/issues/475)). Costs decode throughput, so it's off by default; keep it local to the browser. |
 
 ### `NVD_ENCODE_PROBE_CACHE`
 
@@ -258,6 +259,8 @@ Chrome and/or NVIDIA driver, but glitches and bugs have been reported.
 These flags should suffice: `--enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiOnNvidiaGPUs,VaapiIgnoreDriverChecks`. Note that the [direct backend](#direct-backend) must be used.
 
   On Wayland, also try `--ozone-platform=wayland` or `--ozone-platform-hint=auto`.
+
+If wrong or stale frames appear, for example when stepping through a paused video or seeking, set `NVD_WAIT_ON_END_PICTURE=1`. High speed playback that is already close to the decoder's limit can stutter with it.
 
 While there is no official support, there is a community of users. If you encounter problems, you could leave a comment [here](../../issues/5).
 

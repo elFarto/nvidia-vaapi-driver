@@ -102,6 +102,9 @@ typedef struct
     pthread_mutex_t         mutex;
     pthread_cond_t          cond;
     bool                    decodeFailed;
+    // Set once the surface has been handed out as a dma-buf. The client can
+    // then read the frame without a driver call that would wait for it.
+    atomic_bool             exported;
 } NVSurface;
 
 typedef enum
@@ -176,6 +179,8 @@ typedef struct _BackingImage {
     atomic_uint borrowCount;
     bool        syncInitialized;
     bool        resolving;
+    //recorded after the last write into the image, protected by mutex
+    CUevent     writesDone;
     pthread_mutex_t mutex;
     pthread_cond_t  cond;
     void        *externalMapping;
@@ -427,6 +432,7 @@ typedef struct _NVCodec NVCodec;
 NVSurface *nvGetSurface(NVDriver *drv, VASurfaceID id);
 NVBuffer *nvGetBuffer(NVDriver *drv, VABufferID id);
 void nvSetSurfaceResolving(NVSurface *surface, bool resolving);
+bool nvSurfaceRecordWrites(NVDriver *drv, NVSurface *surface);
 
 typedef struct
 {
@@ -444,6 +450,7 @@ extern const NVFormatInfo formatsInfo[];
 void appendBuffer(AppendableBuffer *ab, const void *buf, uint64_t size);
 int pictureIdxFromSurfaceId(NVDriver *ctx, VASurfaceID surf);
 NVSurface* nvSurfaceFromSurfaceId(NVDriver *drv, VASurfaceID surf);
+bool nvAcquirePictureIdx(NVContext *nvCtx, NVSurface *surface);
 const char *nvColorStandardName(VAProcColorStandardType colorStandard);
 VAProcColorStandardType nvColorStandardFromMatrixCoefficients(uint8_t matrixCoefficients);
 void nvSurfaceResetColorMetadata(NVSurface *surface);
