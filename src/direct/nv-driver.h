@@ -34,6 +34,7 @@ typedef struct {
 typedef struct {
     int nvFd;
     int drmFd;
+    bool useDmaBufHandle;
     uint32_t width;
     uint32_t height;
     uint64_t mods;

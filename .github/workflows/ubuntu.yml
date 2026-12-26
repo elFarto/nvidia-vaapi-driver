@@ -8,13 +8,14 @@ jobs:
       matrix:
         compiler: [clang-15, gcc]
         os: [ubuntu-22.04]
+        buildtype: [debug, debugoptimized]
     runs-on: ${{ matrix.os }}
     env:
       CC: ${{ matrix.compiler }}
       DISTRO: ${{ matrix.os }}
     steps:
     - name: 'Checkout'
-      uses: actions/checkout@v7
+      uses: actions/checkout@v6
     - name: 'Install toolchain'
       if: ${{ (matrix.compiler == 'clang-15') }}
       run: .github/workflows/install-clang.sh 15
@@ -27,8 +28,10 @@ jobs:
           libegl-dev \
           meson
     - name: 'Configure'
-      run: meson setup ./builddir --prefix=/usr -D werror=true
+      run: meson setup ./builddir --prefix=/usr --buildtype=${{ matrix.buildtype }} -D werror=true
     - name: 'Build'
       run: meson compile -C ./builddir
+    - name: 'Test'
+      run: meson test -C ./builddir --suite unit --print-errorlogs --no-rebuild -v
     - name: 'Install'
       run: sudo meson install -C ./builddir
