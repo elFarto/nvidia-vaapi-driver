@@ -148,6 +148,22 @@ if ffmpeg_prog.found()
         },
     )
 
+    # Frames with an odd width or height, read back with vaGetImage. Compares a
+    # hardware decode against FFmpeg's software decoder; skips itself without
+    # libvpx-vp9.
+    if gst_codecs_deps.found()
+        test(
+            'odd_size_readback',
+            find_program('tests/test_odd_size_readback.sh'),
+            timeout : 120,
+            env : {
+                'LIBVA_DRIVER_NAME': 'nvidia',
+                'LIBVA_DRIVERS_PATH': meson.project_build_root(),
+                'LD_LIBRARY_PATH': meson.project_build_root(),
+            },
+        )
+    endif
+
     test(
         'render_node_selection',
         find_program('tests/test_render_node_selection.sh'),
