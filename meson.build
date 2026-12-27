@@ -134,6 +134,20 @@ if ffmpeg_prog.found()
         },
     )
 
+    # AV1 frames split into several tile groups, each sent as its own slice
+    # data buffer. Compares a hardware decode against libdav1d; skips itself
+    # without libaom or dav1d, or if the encoder wrote one tile group per frame.
+    test(
+        'av1_tile_groups',
+        find_program('tests/test_av1_tile_groups.sh'),
+        timeout : 120,
+        env : {
+            'LIBVA_DRIVER_NAME': 'nvidia',
+            'LIBVA_DRIVERS_PATH': meson.project_build_root(),
+            'LD_LIBRARY_PATH': meson.project_build_root(),
+        },
+    )
+
     # AV1 with superres, where references are coded narrower than they are
     # shown. Compares a hardware decode against libdav1d; skips itself without
     # SVT-AV1 or dav1d, or if the encoder did not use the tools it needs.
