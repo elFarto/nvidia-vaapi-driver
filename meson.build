@@ -148,6 +148,20 @@ if ffmpeg_prog.found()
         },
     )
 
+    # AV1 with superres, where references are coded narrower than they are
+    # shown. Compares a hardware decode against libdav1d; skips itself without
+    # SVT-AV1 or dav1d, or if the encoder did not use the tools it needs.
+    test(
+        'av1_superres',
+        find_program('tests/test_av1_superres.sh'),
+        timeout : 120,
+        env : {
+            'LIBVA_DRIVER_NAME': 'nvidia',
+            'LIBVA_DRIVERS_PATH': meson.project_build_root(),
+            'LD_LIBRARY_PATH': meson.project_build_root(),
+        },
+    )
+
     # Decoding into more than 32 distinct surfaces, which NVDEC can't address
     # at once, so picture indices have to be reused (#397). Compares a hardware
     # decode against FFmpeg's software decoder; skips itself without libx264.
@@ -161,6 +175,22 @@ if ffmpeg_prog.found()
             'LD_LIBRARY_PATH': meson.project_build_root(),
         },
     )
+
+    # Frames with an odd width or height, read back with vaGetImage. Compares a
+    # hardware decode against FFmpeg's software decoder; skips itself without
+    # libvpx-vp9.
+    if gst_codecs_deps.found()
+        test(
+            'odd_size_readback',
+            find_program('tests/test_odd_size_readback.sh'),
+            timeout : 120,
+            env : {
+                'LIBVA_DRIVER_NAME': 'nvidia',
+                'LIBVA_DRIVERS_PATH': meson.project_build_root(),
+                'LD_LIBRARY_PATH': meson.project_build_root(),
+            },
+        )
+    endif
 
     test(
         'render_node_selection',
