@@ -4239,7 +4239,9 @@ static VAStatus nvQuerySurfaceAttributes(
     if (num_attribs != NULL) {
         int cnt = 4;
         if (cfg->chromaFormat == cudaVideoChromaFormat_444) {
-            cnt += 1;
+            if (cfg->surfaceFormat != cudaVideoSurfaceFormat_YUV444_16Bit) {
+                cnt += 1;
+            }
 #if VA_CHECK_VERSION(1, 20, 0)
             cnt += 1;
 #endif
@@ -4291,11 +4293,15 @@ static VAStatus nvQuerySurfaceAttributes(
          * but we don't always have enough information to determine exactly which
          * pixel formats should be used (for instance, AV1 10-bit videos) */
         if (cfg->chromaFormat == cudaVideoChromaFormat_444) {
-            attrib_list[attrib_idx].type = VASurfaceAttribPixelFormat;
-            attrib_list[attrib_idx].flags = 0;
-            attrib_list[attrib_idx].value.type = VAGenericValueTypeInteger;
-            attrib_list[attrib_idx].value.value.i = VA_FOURCC_444P;
-            attrib_idx += 1;
+            //an 8-bit surface can't hold a 10/12-bit decode, and FFmpeg would pick it
+            //as the only format it can map
+            if (cfg->surfaceFormat != cudaVideoSurfaceFormat_YUV444_16Bit) {
+                attrib_list[attrib_idx].type = VASurfaceAttribPixelFormat;
+                attrib_list[attrib_idx].flags = 0;
+                attrib_list[attrib_idx].value.type = VAGenericValueTypeInteger;
+                attrib_list[attrib_idx].value.value.i = VA_FOURCC_444P;
+                attrib_idx += 1;
+            }
 #if VA_CHECK_VERSION(1, 20, 0)
             attrib_list[attrib_idx].type = VASurfaceAttribPixelFormat;
             attrib_list[attrib_idx].flags = 0;
