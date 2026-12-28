@@ -162,6 +162,20 @@ if ffmpeg_prog.found()
         },
     )
 
+    # HEVC 4:4:4 at 10 and 12 bits, which FFmpeg must not decode into an
+    # 8-bit surface. Compares against FFmpeg's software decoder; skips itself
+    # without a high bit depth libx265.
+    test(
+        'hevc_444_high_bit_depth',
+        find_program('tests/test_hevc_444_high_bit_depth.sh'),
+        timeout : 120,
+        env : {
+            'LIBVA_DRIVER_NAME': 'nvidia',
+            'LIBVA_DRIVERS_PATH': meson.project_build_root(),
+            'LD_LIBRARY_PATH': meson.project_build_root(),
+        },
+    )
+
     # Decoding into more than 32 distinct surfaces, which NVDEC can't address
     # at once, so picture indices have to be reused (#397). Compares a hardware
     # decode against FFmpeg's software decoder; skips itself without libx264.
