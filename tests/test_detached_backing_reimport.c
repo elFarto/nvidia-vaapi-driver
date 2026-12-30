@@ -115,72 +115,24 @@ static int pickDecodeConfigs(VADisplay dpy, unsigned int rtFormat,
     return found;
 }
 
-static VAStatus importExportedSurface(VADisplay dpy, unsigned int rtFormat, uint32_t fourcc,
+static VAStatus importExportedSurface(VADisplay dpy, unsigned int rtFormat,
                                       unsigned int width, unsigned int height,
-                                      const VADRMPRIMESurfaceDescriptor *desc, bool usePrime2,
+                                      VADRMPRIMESurfaceDescriptor *desc,
                                       VASurfaceID *outSurface) {
-    VASurfaceAttrib attrs[3];
-    unsigned int numAttribs = 0;
-    VASurfaceAttribExternalBuffers ext;
-    uintptr_t bufFds[4];
-    VADRMPRIMESurfaceDescriptor descCopy = *desc;
-
-    if (!usePrime2) {
-        memset(&ext, 0, sizeof(ext));
-        ext.pixel_format = fourcc;
-        ext.width = width;
-        ext.height = height;
-        ext.num_planes = desc->num_layers;
-        ext.num_buffers = desc->num_objects;
-        for (uint32_t o = 0; o < desc->num_objects; o++) {
-            bufFds[o] = (uintptr_t) desc->objects[o].fd;
-            ext.data_size += desc->objects[o].size;
-        }
-        for (uint32_t l = 0; l < desc->num_layers; l++) {
-            ext.pitches[l] = desc->layers[l].pitch[0];
-            ext.offsets[l] = desc->layers[l].offset[0];
-        }
-        ext.buffers = bufFds;
-
-        attrs[numAttribs].type = VASurfaceAttribMemoryType;
-        attrs[numAttribs].flags = VA_SURFACE_ATTRIB_SETTABLE;
-        attrs[numAttribs].value.type = VAGenericValueTypeInteger;
-        attrs[numAttribs].value.value.i = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME;
-        numAttribs++;
-
-        attrs[numAttribs].type = VASurfaceAttribExternalBufferDescriptor;
-        attrs[numAttribs].flags = VA_SURFACE_ATTRIB_SETTABLE;
-        attrs[numAttribs].value.type = VAGenericValueTypePointer;
-        attrs[numAttribs].value.value.p = &ext;
-        numAttribs++;
-
-        attrs[numAttribs].type = VASurfaceAttribPixelFormat;
-        attrs[numAttribs].flags = VA_SURFACE_ATTRIB_SETTABLE;
-        attrs[numAttribs].value.type = VAGenericValueTypeInteger;
-        attrs[numAttribs].value.value.i = (int) fourcc;
-        numAttribs++;
-    } else {
-        attrs[numAttribs].type = VASurfaceAttribMemoryType;
-        attrs[numAttribs].flags = VA_SURFACE_ATTRIB_SETTABLE;
-        attrs[numAttribs].value.type = VAGenericValueTypeInteger;
-        attrs[numAttribs].value.value.i = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2;
-        numAttribs++;
-
-        attrs[numAttribs].type = VASurfaceAttribExternalBufferDescriptor;
-        attrs[numAttribs].flags = VA_SURFACE_ATTRIB_SETTABLE;
-        attrs[numAttribs].value.type = VAGenericValueTypePointer;
-        attrs[numAttribs].value.value.p = &descCopy;
-        numAttribs++;
-    }
-
-    return vaCreateSurfaces(dpy, rtFormat, width, height, outSurface, 1, attrs, numAttribs);
+    VASurfaceAttrib attrs[] = {
+        { VASurfaceAttribMemoryType, VA_SURFACE_ATTRIB_SETTABLE,
+          { VAGenericValueTypeInteger, { .i = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 } } },
+        { VASurfaceAttribExternalBufferDescriptor, VA_SURFACE_ATTRIB_SETTABLE,
+          { VAGenericValueTypePointer, { .p = desc } } },
+    };
+    return vaCreateSurfaces(dpy, rtFormat, width, height, outSurface, 1, attrs, 2);
 }
 
-static bool testSameResolutionReimport(VADisplay dpy, unsigned int rtFormat, uint32_t fourcc,
+static bool testSameResolutionReimport(VADisplay dpy, unsigned int rtFormat,
                                        const VAProfile *profileCandidates, size_t numProfileCandidates,
                                        unsigned int width, unsigned int height,
-                                       bool usePrime2, TeardownOrder teardownOrder,
-                                       int displayFdBase, int maxExpectedCachedFds,
+                                       TeardownOrder teardownOrder,
+                                       int displayFdBase,
                                        const char *label) {
     VAConfigID configs[2] = { VA_INVALID_ID, VA_INVALID_ID };
     int numConfigs = pickDecodeConfigs(dpy, rtFormat, profileCandidates, numProfileCandidates, configs);
@@ -260,8 +212,8 @@ static bool testSameResolutionReimport(VADisplay dpy, unsigned int rtFormat, uin
         VASurfaceID impSurfs[POOL_SIZE];
         int importedCount = 0;
         for (int i = 0; i < exportedCount; i++) {
-            st = importExportedSurface(dpy, rtFormat, fourcc, width, height,
-                                       &descs[i], usePrime2, &impSurfs[i]);
+            st = importExportedSurface(dpy, rtFormat, width, height,
+                                       &descs[i], &impSurfs[i]);
             if (st != VA_STATUS_SUCCESS) {
                 fprintf(stderr, "[FAIL] %s: cycle %d surface %d/%d import failed: %s\n",
                         label, c, i, exportedCount, vaErrorStr(st));
@@ -300,8 +252,7 @@ static bool testSameResolutionReimport(VADisplay dpy, unsigned int rtFormat, uin
         closeExportDescriptor(&descs[i]);
     }
 
-    // Exercise direct_realiseSurface() pruning before allocating a new stream's
-    // surface when client FDs were closed only after context teardown.
+    // Start a new stream after the client closed its FDs following context teardown.
     VASurfaceID nextSurf = VA_INVALID_ID;
     int extraLiveFds = 0;
     if (ok && teardownOrder == TEARDOWN_CLOSE_AFTER_DESTROY_CONTEXT_THEN_REALISE) {
@@ -322,18 +273,16 @@ static bool testSameResolutionReimport(VADisplay dpy, unsigned int rtFormat, uin
                 fprintf(stderr, "[FAIL] %s: vaExportSurfaceHandle(next): %s\n", label, vaErrorStr(st));
                 ok = false;
             } else {
-                // Keep nextSurf alive (attached, not detached) while checking
-                // that the prior stream's dead detached images were already pruned
-                // during direct_realiseSurface().
+                // Only the next live surface may retain DMA-BUF descriptors.
                 extraLiveFds = (int) nextDesc.num_objects;
                 closeExportDescriptor(&nextDesc);
             }
         }
     }
 
-    if (ok && displayFdBase >= 0 && maxExpectedCachedFds >= 0) {
+    if (ok && displayFdBase >= 0) {
         int fdDelta = countSelfDmaBufFds() - displayFdBase;
-        int limit = maxExpectedCachedFds + extraLiveFds;
+        int limit = extraLiveFds;
         if (fdDelta > limit) {
             fprintf(stderr, "[FAIL] %s: expected <= %d total dma-buf FDs after teardown, got %d\n",
                     label, limit, fdDelta);
@@ -386,8 +335,8 @@ static bool testP012ExportAsP016RoundTrip(VADisplay dpy) {
 
     vaDestroySurfaces(dpy, &orig, 1);
 
-    st = importExportedSurface(dpy, VA_RT_FORMAT_YUV420_12, desc.fourcc, 640, 360,
-                               &desc, true, &imp);
+    st = importExportedSurface(dpy, VA_RT_FORMAT_YUV420_12, 640, 360,
+                               &desc, &imp);
     closeExportDescriptor(&desc);
     if (st != VA_STATUS_SUCCESS) {
         fprintf(stderr, "[FAIL] %s: re-import (fourcc=0x%08x) failed: %s\n",
@@ -428,23 +377,12 @@ int main(void) {
     }
 
     const char *vendor = vaQueryVendorString(dpy);
-    if (vendor == NULL || strstr(vendor, "direct backend") == NULL) {
-        fprintf(stderr, "Skipping: not running direct backend (vendor=%s)\n", vendor ? vendor : "null");
+    if (vendor == NULL || strstr(vendor, "ultra-direct backend") == NULL) {
+        fprintf(stderr, "Skipping: not running ultra-direct backend (vendor=%s)\n", vendor ? vendor : "null");
         vaTerminate(dpy);
         close(drmFd);
         return SKIP_EXIT_CODE;
     }
-
-    int maxCachedImages = 16;
-    const char *maxEnv = getenv("NVD_MAX_DETACHED_BACKING_IMAGES");
-    if (maxEnv != NULL && maxEnv[0] != '\0') {
-        char *end = NULL;
-        unsigned long parsed = strtoul(maxEnv, &end, 10);
-        if (end != maxEnv && *end == '\0') {
-            maxCachedImages = (int) parsed;
-        }
-    }
-    const int maxExpectedCachedFds = maxCachedImages * 2; // at most 2 planes for NV12/P010
 
     static const VAProfile nv12Profiles[] = {
         VAProfileH264Main,
@@ -463,26 +401,26 @@ int main(void) {
     printf("\n=== nvidia-vaapi-driver detached backing-image re-import tests ===\n\n");
 
     bool ok = true;
-    ok &= testSameResolutionReimport(dpy, VA_RT_FORMAT_YUV420, VA_FOURCC_NV12,
+    ok &= testSameResolutionReimport(dpy, VA_RT_FORMAT_YUV420,
                                      nv12Profiles, sizeof(nv12Profiles) / sizeof(nv12Profiles[0]),
-                                     3840, 2160, false, TEARDOWN_CLOSE_BEFORE_DESTROY_BORROWED,
-                                     displayFdBase, maxExpectedCachedFds,
-                                     "4K NV12 x25 DRM_PRIME (close -> destroy borrowed)");
-    ok &= testSameResolutionReimport(dpy, VA_RT_FORMAT_YUV420, VA_FOURCC_NV12,
+                                     3840, 2160, TEARDOWN_CLOSE_BEFORE_DESTROY_BORROWED,
+                                     displayFdBase,
+                                     "4K NV12 x25 DRM_PRIME_2 (close -> destroy borrowed)");
+    ok &= testSameResolutionReimport(dpy, VA_RT_FORMAT_YUV420,
                                      nv12Profiles, sizeof(nv12Profiles) / sizeof(nv12Profiles[0]),
-                                     3840, 2160, true, TEARDOWN_CLOSE_BEFORE_DESTROY_CONTEXT,
-                                     displayFdBase, maxExpectedCachedFds,
+                                     3840, 2160, TEARDOWN_CLOSE_BEFORE_DESTROY_CONTEXT,
+                                     displayFdBase,
                                      "4K NV12 x25 DRM_PRIME_2 (destroy borrowed -> close -> ctx)");
-    ok &= testSameResolutionReimport(dpy, VA_RT_FORMAT_YUV420, VA_FOURCC_NV12,
+    ok &= testSameResolutionReimport(dpy, VA_RT_FORMAT_YUV420,
                                      nv12Profiles, sizeof(nv12Profiles) / sizeof(nv12Profiles[0]),
-                                     3840, 2160, false, TEARDOWN_CLOSE_AFTER_DESTROY_CONTEXT_THEN_REALISE,
-                                     displayFdBase, maxExpectedCachedFds,
-                                     "4K NV12 x25 DRM_PRIME (ctx -> close -> realise next)");
-    ok &= testSameResolutionReimport(dpy, VA_RT_FORMAT_YUV420_10, VA_FOURCC_P010,
+                                     3840, 2160, TEARDOWN_CLOSE_AFTER_DESTROY_CONTEXT_THEN_REALISE,
+                                     displayFdBase,
+                                     "4K NV12 x25 DRM_PRIME_2 (ctx -> close -> realise next)");
+    ok &= testSameResolutionReimport(dpy, VA_RT_FORMAT_YUV420_10,
                                      p010Profiles, sizeof(p010Profiles) / sizeof(p010Profiles[0]),
-                                     3840, 2160, false, TEARDOWN_CLOSE_BEFORE_DESTROY_BORROWED,
-                                     displayFdBase, maxExpectedCachedFds,
-                                     "4K P010 x25 DRM_PRIME (close -> destroy borrowed)");
+                                     3840, 2160, TEARDOWN_CLOSE_BEFORE_DESTROY_BORROWED,
+                                     displayFdBase,
+                                     "4K P010 x25 DRM_PRIME_2 (close -> destroy borrowed)");
     ok &= testP012ExportAsP016RoundTrip(dpy);
 
     vaTerminate(dpy);

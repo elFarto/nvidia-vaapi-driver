@@ -11,3 +11,22 @@ va-api-nvidia.files
 va-api-nvidia.includes
 meson.build.user
 .idea
+/samples/compat/*.ts
+/samples/compat/*.nv12
+/samples/compat/*.ivf
+/samples/compat/*.h264
+/samples/compat/*.hevc
+/samples/compat/*.vc1
+/samples/compat/*.m4v
+/samples/compat/*.raw
+/samples/compat/*.p010
+/samples/compat/*.p012
+/samples/compat/*.setup
+/build/
+/open-gpu-doc/
+/open-gpu-kernel-modules/
+
+# Local compatibility reports from GitHub issues
+/reports/
+/opencode.json
+__pycache__/

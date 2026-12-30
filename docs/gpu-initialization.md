@@ -1,0 +1,54 @@
+# Initialize an NVIDIA GPU and create an NVDEC channel
+
+This sequence was exercised on Linux x86-64 with a GeForce RTX 5070 and driver 615.78.08. Use the [RM ioctl ABI](rm-kernel-api.md) for the calls. The GPU object classes and firmware ABI can change with the GPU generation.
+
+For Pascal and older driver ABIs, see [RM portability and the GTX 1060 investigation](rm-portability.md).
+
+## Select and attach the GPU
+
+1. Open `/dev/nvidiactl`. Use `CHECK_VERSION_STR` in strict mode with the version of the loaded kernel module. Query `CARD_INFO` and select a valid entry by PCI address or Linux minor.
+2. Open `/dev/nvidia<minor>` and send `REGISTER_FD` on it with the main control fd in `ctl_fd`. Keep the registered GPU fd open for the lifetime of the client. It is also the fd used for legacy system-memory allocation.
+3. Allocate the client with `RM_ALLOC`, class `NV01_ROOT` and otherwise zero inputs. Save the returned client handle. Allocate a device under that client and subdevice index 0 under the device. Set `NV0080_ALLOC_PARAMETERS.deviceId` to the RM device instance. The working single-GPU prototype uses the Linux minor here. For a general selector, use the selected card's GPU ID with root control `NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2` and take the returned `deviceInstance`. Leave `hClientShare=0` for an independent client. The traced VDPAU client shares a VA space with another client, which the standalone path does not require.
+4. Optionally query `NV0080_CTRL_CMD_GPU_GET_NUM_SUBDEVICES` and `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` on the device. Query `NV2080_CTRL_CMD_GPU_GET_ENGINES_V2` on the subdevice and choose an entry for which `NV2080_ENGINE_TYPE_IS_NVDEC` is true. Use that engine type for the channel and extract the decoder instance with `NV2080_ENGINE_TYPE_NVDEC_IDX`. The tested engine was NVDEC0, type `0x13`, instance 0.
+5. Optionally query `NV2080_CTRL_CMD_FB_GET_INFO_V2` on the subdevice for `IS_ZERO_FB` and `RAM_LOCATION`. RM currently hardcodes `RAM_LOCATION` to `GPU_DEDICATED`, so `IS_ZERO_FB` is the useful zero-FB signal until that changes. On a zero-FB GPU, use `NV01_MEMORY_SYSTEM` with block-linear/contiguous attributes for allocations that need GPU-local placement; see [the memory class table](#object-classes-in-the-working-path) and [unified memory notes](rm-portability.md#unified-memory-zero-fb).
+
+`REGISTER_FD` associates the open GPU file with the control file. `ATTACH_GPUS_TO_FD` takes GPU IDs and is used on a separate control fd for each VRAM export. Linux minor, GPU ID, RM device instance, client-selected object handle and engine instance are distinct identifiers. [Root GPU controls](../open-gpu-kernel-modules/src/common/sdk/nvidia/inc/ctrl/ctrl0000/ctrl0000gpu.h) · [Device GPU controls](../open-gpu-kernel-modules/src/common/sdk/nvidia/inc/ctrl/ctrl0080/ctrl0080gpu.h) · [Subdevice GPU controls](../open-gpu-kernel-modules/src/common/sdk/nvidia/inc/ctrl/ctrl2080/ctrl2080gpu.h)
+
+## Object classes in the working path
+
+| Class | Parent | Purpose and allocation payload |
+| --- | --- | --- |
+| [`NV01_ROOT` (`0x0000`)](../open-gpu-kernel-modules/src/common/sdk/nvidia/inc/class/cl0000.h) | None | Creates the client and handle namespace. Linux allocates the userspace client class. |
+| [`NV01_DEVICE_0` (`0x0080`)](../open-gpu-kernel-modules/src/common/sdk/nvidia/inc/class/cl0080.h) | Client | Logical device and parent for memory and channel resources. Use `NV0080_ALLOC_PARAMETERS`. |
+| [`NV20_SUBDEVICE_0` (`0x2080`)](../open-gpu-kernel-modules/src/common/sdk/nvidia/inc/class/cl2080.h) | Device | Selects a GPU subdevice. Target for engine queries and parent of USERMODE. Use `NV2080_ALLOC_PARAMETERS.subDeviceId=0` on the tested device. |
+| [`NV01_MEMORY_VIRTUAL` (`0x0070`)](../open-gpu-kernel-modules/src/common/sdk/nvidia/inc/class/cl0070.h) | Device | Virtual-memory object passed as `hDma` for decoder buffers and as the tested channel's `hObjectBuffer`. Use zeroed `NV_MEMORY_VIRTUAL_ALLOCATION_PARAMS`. The internal meaning of the legacy channel field in this configuration is unconfirmed. |
+| [`HOPPER_USERMODE_A` (`0xc661`)](../open-gpu-kernel-modules/src/common/sdk/nvidia/inc/class/clc661.h) | Subdevice | CPU-visible USERMODE register aperture used for the channel doorbell. Allocate `NV_HOPPER_USERMODE_A_PARAMS` with `bBar1Mapping=NV_TRUE` and CPU-map `NVC361_NV_USERMODE__SIZE`. |
+| [`NV01_MEMORY_SYSTEM` (`0x003e`)](../open-gpu-kernel-modules/src/common/sdk/nvidia/inc/class/cl003e.h) | Device | System memory backing the error notifier, pushbuffer, semaphore page and picture input. Use the fd-wrapped legacy allocation. On zero-FB GPUs this class also backs GPU-local block-linear surfaces and USERD. |
+| [`NV01_CONTEXT_DMA_FROM_MEMORY` (`0x0002`)](../open-gpu-kernel-modules/src/common/sdk/nvidia/inc/class/cl0002.h) | Device | Describes the error notifier storage. Use `NV_CONTEXT_DMA_ALLOCATION_PARAMS` with notifier type, hash table disabled, backing handle in `hMemory`, offset 0 and inclusive `limit`. |
+| [`NV50_MEMORY_VIRTUAL` (`0x50a0`)](../open-gpu-kernel-modules/src/common/sdk/nvidia/inc/class/cl50a0.h) | Device | Virtual memory range into which the pushbuffer backing is DMA-mapped. Use `NV_MEMORY_ALLOCATION_PARAMS` with type DMA. |
+| [`NV01_MEMORY_LOCAL_USER` (`0x0040`)](../open-gpu-kernel-modules/src/common/sdk/nvidia/inc/class/cl0040.h) | Device | Dedicated-VRAM local memory class used for USERD and the decoder's reconstructed surfaces on discrete GPUs. Use `NV_MEMORY_ALLOCATION_PARAMS`. Zero-FB GPUs reject this class and use `NV01_MEMORY_SYSTEM` for the same local placement instead. |
+| [`BLACKWELL_CHANNEL_GPFIFO_B` (`0xca6f`)](../open-gpu-kernel-modules/src/common/sdk/nvidia/inc/class/clca6f.h) | Device | Scheduled host submission channel. Use `NV_CHANNEL_ALLOC_PARAMS`. |
+| [`NVCFB0_VIDEO_DECODER` (`0xcfb0`)](../open-gpu-kernel-modules/src/common/sdk/nvidia/inc/class/clcfb0.h) | **Channel** | NVDEC engine object. Use `NV_NVDEC_ALLOCATION_PARAMETERS` with `size=sizeof(struct type)`, selected `engineInstance` and `prohibitMultipleInstances=0`. |
+
+## Allocate the submission resources in order
+
+1. Allocate the virtual-memory and USERMODE objects above. Map USERMODE on the CPU using the subdevice. The doorbell register is `NVC361_NOTIFY_CHANNEL_PENDING` at byte offset `0x90`.
+2. Allocate `0xb0` bytes of noncontiguous write-back system memory for the error notifier, CPU-map it for diagnostics and DMA-map it through class `0x0070` with cache snooping enabled. Create the context DMA object with the notifier parameters above and `limit=0xaf`. The channel receives the context DMA handle.
+3. Allocate a class `0x50a0` virtual range with owner tag `0x70757368`, type DMA, size `0x1500`, alignment `0x2000`, and `NVOS32_ALLOC_FLAGS_{VIRTUAL,MEMORY_HANDLE_PROVIDED,ALIGNMENT_FORCE}`. These are the observed allocation inputs. The driver's sizing rule for that virtual-range request is unconfirmed. Allocate `0x10000` bytes of noncontiguous write-combined system memory for the ring and commands. CPU-map and clear it. DMA-map the full backing through the `0x50a0` handle with map flags zero. Use the returned base VA plus `0x1000` for the ring. Reserve `0x100` command bytes per ring entry starting at backing offset `0x2000`.
+4. Allocate USERD with owner equal to the client, type DMA, size and alignment `0x200`, flags `PERSISTENT_VIDMEM | ALIGNMENT_FORCE`, and the `NVOS32_ATTR_PAGE_SIZE_4KB` field on discrete GPUs. CPU-map it using the subdevice. On zero-FB GPUs allocate USERD with class `NV01_MEMORY_SYSTEM` instead; omit `PERSISTENT_VIDMEM`. This memory contains GPU GET and CPU PUT indices.
+5. Allocate the GPFIFO channel with a zeroed **`0x178` byte** allocation block and set `hObjectError` to the context DMA object, `hObjectBuffer` to class `0x0070`, `gpFifoOffset` to the ring VA, `gpFifoEntries=64`, `hUserdMemory[0]` to USERD and `engineType` to the selected type. Set the channel `flags` field's `NVOS04_FLAGS_CHANNEL_PBDMA_ACQUIRE_TIMEOUT` bit (bit 27). Without it, an unsatisfied host-semaphore acquire waits forever and can wedge later stop/teardown operations; with it, the acquire times out after about 2 seconds and raises a robust-channel error. Save returned `cid` for diagnostics. The outer allocation uses `paramsSize=0`, so the full class-defined block must be present. A previous 256-byte block caused the later bind to report `NV_ERR_INVALID_CLIENT`.
+6. Send the following controls on the channel, using the exact size of each control's SDK parameter block. Allocate the NVDEC object after getting the token, then query its class/engine ID.
+
+| Channel control | Inputs and outputs | Purpose |
+| --- | --- | --- |
+| `NVA06F_CTRL_CMD_BIND` (`0xa06f0104`) | `NVA06F_CTRL_BIND_PARAMS.engineType` | Bind the channel to the selected engine. |
+| `NVA06F_CTRL_CMD_GPFIFO_SCHEDULE` (`0xa06f0103`) | `NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS.bEnable=NV_TRUE` and leave the remaining bytes zero | Enable scheduling. The parameter block is three bytes. |
+| `NVC36F_CTRL_CMD_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX` (`0xc36f010a`) | `NVC36F_CTRL_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX_PARAMS.index=3` | Set the notification index from the working capture. The reason this configuration selected index 3 is unconfirmed. |
+| `NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN` (`0xc36f0108`) | `NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN_PARAMS.workSubmitToken` is returned | Obtain the token written to the USERMODE doorbell. |
+| `NV906F_CTRL_GET_CLASS_ENGINEID` (`0x906f0101`) | Set `NV906F_CTRL_GET_CLASS_ENGINEID_PARAMS.hObject` to the decoder handle. Read `classEngineID`, `classID` and `engineID`. | Resolve the value for the GPU's `SET_OBJECT` command. |
+
+7. Allocate and clear a `0x1000` byte noncontiguous cached system-memory fence page. CPU-map it, then DMA-map it through class `0x0070` with the **subdevice** in `hDevice` and 4 KiB page size plus cache snooping (`0x110`). Use the CPU pointer to await semaphore writes and the GPU VA in command packets.
+
+[Memory and DMA flags](../open-gpu-kernel-modules/src/common/sdk/nvidia/inc/nvos.h) · [Channel parameters](../open-gpu-kernel-modules/src/common/sdk/nvidia/inc/alloc/alloc_channel.h) · [USERMODE registers](../open-gpu-kernel-modules/src/common/sdk/nvidia/inc/class/clc361.h) · [Bind and schedule](../open-gpu-kernel-modules/src/common/sdk/nvidia/inc/ctrl/ctrla06f.h) · [Token controls](../open-gpu-kernel-modules/src/common/sdk/nvidia/inc/ctrl/ctrlc36f.h) · [Class/engine ID](../open-gpu-kernel-modules/src/common/sdk/nvidia/inc/ctrl/ctrl906f.h)
+
+The [decoder guide](mpeg2-nvdec.md) starts with this channel, its pushbuffer and fence mappings, and the returned token and class/engine ID. On teardown, wait for decoder and display use to finish, release imports and mappings, free the RM client tree, and close the GPU and control fds.

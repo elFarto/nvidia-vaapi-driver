@@ -42,22 +42,20 @@ install_deps() {
     if command -v dnf >/dev/null 2>&1; then
         run_sudo dnf install -y \
             gcc meson ninja-build pkgconf-pkg-config \
-            libva-devel libdrm-devel libglvnd-devel \
-            gstreamer1-plugins-bad-free-devel nv-codec-headers
+            libva-devel libdrm-devel kernel-headers git python3 libva-utils
     elif command -v apt-get >/dev/null 2>&1; then
         run_sudo apt-get update
         run_sudo apt-get install -y \
             build-essential meson ninja-build pkg-config \
-            libva-dev libegl-dev libdrm-dev \
-            libgstreamer-plugins-bad1.0-dev libffmpeg-nvenc-dev vainfo
+            libva-dev libdrm-dev git python3 vainfo
     elif command -v pacman >/dev/null 2>&1; then
         run_sudo pacman -S --needed \
             base-devel meson ninja pkgconf libva libdrm \
-            gst-plugins-bad ffnvcodec-headers libglvnd libva-utils
+            git python libva-utils
     elif command -v zypper >/dev/null 2>&1; then
         run_sudo zypper install -y \
             gcc meson ninja pkg-config libva-devel libdrm-devel \
-            Mesa-libEGL-devel gstreamer-plugins-bad-devel nv-codec-headers
+            git python3
     else
         echo "No supported package manager found. Install the build dependencies manually." >&2
         exit 1
@@ -139,30 +137,41 @@ if [ "$INSTALL_DEPS" -eq 1 ]; then
     install_deps
 fi
 
-for cmd in meson pkg-config; do
+for cmd in git meson ninja python3 pkg-config; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         echo "Missing command: $cmd. Run ./install.sh --deps or install dependencies manually." >&2
         exit 1
     fi
 done
 
+if ! pkg-config --atleast-version=1.23 libva; then
+    echo "The ultra-direct branch requires libva 2.23 or newer (VA-API 1.23)." >&2
+    exit 1
+fi
+./fetch-nvidia.sh
+
 if [ "$CLEAN_BUILD" -eq 1 ]; then
     rm -rf "$BUILD_DIR"
 fi
 
-if [ -d "$BUILD_DIR" ]; then
-    meson setup "$BUILD_DIR" --prefix=/usr --buildtype=release --reconfigure
+if [ -f "$BUILD_DIR/meson-private/coredata.dat" ]; then
+    meson setup "$BUILD_DIR" --prefix=/usr --buildtype=release -Dc_std=c23 --reconfigure
 else
     meson setup "$BUILD_DIR" --prefix=/usr --buildtype=release
 fi
 
-meson compile -C "$BUILD_DIR"
+meson compile -C "$BUILD_DIR" va
 backup_existing_driver
-run_sudo meson install -C "$BUILD_DIR"
+run_sudo meson install -C "$BUILD_DIR" --no-rebuild
 
 if [ "$RUN_TEST" -eq 1 ]; then
     if command -v vainfo >/dev/null 2>&1 && [ -e "$RENDER_DEVICE" ]; then
-        LIBVA_DRIVER_NAME=nvidia vainfo --display drm --device "$RENDER_DEVICE"
+        info=$(LIBVA_DRIVER_NAME=nvidia LIBVA_DRIVERS_PATH="$(driver_dir)" vainfo --display drm --device "$RENDER_DEVICE")
+        printf '%s\n' "$info"
+        if [[ $info != *"ultra-direct backend"* ]]; then
+            echo "vainfo did not load the ultra-direct driver" >&2
+            exit 1
+        fi
     else
         echo "Skipping vainfo smoke test; install vainfo or set RENDER_DEVICE if needed."
     fi

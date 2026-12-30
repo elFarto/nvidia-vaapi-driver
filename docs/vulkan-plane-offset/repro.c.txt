@@ -1,0 +1,198 @@
+// Standalone Linux Vulkan test. No memory import, binding or queue submission.
+// cc -std=c11 -Wall -Wextra repro.c -o repro -lvulkan
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <vulkan/vulkan.h>
+
+#define CHECK(call) do {                                                \
+    VkResult result = (call);                                           \
+    if (result != VK_SUCCESS) {                                         \
+        fprintf(stderr, "%s failed (VkResult %d)\n", #call, result);      \
+        exit(2);                                                        \
+    }                                                                   \
+} while (0)
+
+static const uint64_t modifier = UINT64_C(0x0300000000606011);
+static const VkFormat format = VK_FORMAT_R8G8_UNORM;
+
+static VkPhysicalDevice select_gpu(VkInstance instance)
+{
+    uint32_t count = 0;
+    CHECK(vkEnumeratePhysicalDevices(instance, &count, NULL));
+    VkPhysicalDevice *devices = calloc(count, sizeof(*devices));
+    if (!devices || !count)
+        exit(2);
+    CHECK(vkEnumeratePhysicalDevices(instance, &count, devices));
+    VkPhysicalDevice gpu = VK_NULL_HANDLE;
+    for (uint32_t i = 0; i < count; ++i) {
+        VkPhysicalDeviceProperties p;
+        vkGetPhysicalDeviceProperties(devices[i], &p);
+        if (p.vendorID == 0x10de && p.apiVersion >= VK_API_VERSION_1_2) {
+            gpu = devices[i];
+            printf("%s, driverVersion=0x%08x\n", p.deviceName, p.driverVersion);
+            break;
+        }
+    }
+    free(devices);
+    if (!gpu) {
+        fprintf(stderr, "No NVIDIA Vulkan 1.2 device found\n");
+        exit(2);
+    }
+    return gpu;
+}
+
+static void check_modifier(VkPhysicalDevice gpu)
+{
+    VkDrmFormatModifierPropertiesListEXT list = {
+        .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
+    };
+    VkFormatProperties2 props = {
+        .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, .pNext = &list,
+    };
+    vkGetPhysicalDeviceFormatProperties2(gpu, format, &props);
+    list.pDrmFormatModifierProperties = calloc(list.drmFormatModifierCount,
+                                              sizeof(VkDrmFormatModifierPropertiesEXT));
+    if (!list.pDrmFormatModifierProperties)
+        exit(2);
+    vkGetPhysicalDeviceFormatProperties2(gpu, format, &props);
+    int found = 0;
+    for (uint32_t i = 0; i < list.drmFormatModifierCount; ++i) {
+        const VkDrmFormatModifierPropertiesEXT *m = &list.pDrmFormatModifierProperties[i];
+        if (m->drmFormatModifier == modifier && m->drmFormatModifierPlaneCount == 1 &&
+            (m->drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))
+            found = 1;
+    }
+    free(list.pDrmFormatModifierProperties);
+    if (!found) {
+        fprintf(stderr, "Required single-plane sampled modifier unavailable\n");
+        exit(2);
+    }
+    printf("R8G8_UNORM 320x180 modifier=0x%016" PRIx64 " planes=1\n", modifier);
+}
+
+static int test(VkPhysicalDevice gpu, VkDevice device, int external)
+{
+    const VkPhysicalDeviceExternalImageFormatInfo ext = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+    };
+    const VkPhysicalDeviceImageDrmFormatModifierInfoEXT mod = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
+        .pNext = external ? &ext : NULL,
+        .drmFormatModifier = modifier,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    const VkPhysicalDeviceImageFormatInfo2 query = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+        .pNext = &mod,
+        .format = format,
+        .type = VK_IMAGE_TYPE_2D,
+        .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
+        .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+    };
+    VkExternalImageFormatProperties features = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
+    };
+    VkImageFormatProperties2 props = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+        .pNext = external ? &features : NULL,
+    };
+    VkResult support = vkGetPhysicalDeviceImageFormatProperties2(gpu, &query, &props);
+    if (!external && support == VK_ERROR_FORMAT_NOT_SUPPORTED) {
+        puts("Non-external control unsupported");
+        return 0;
+    }
+    CHECK(support);
+    printf("DMA_BUF=%d externalMemoryFeatures=0x%x\n", external,
+           features.externalMemoryProperties.externalMemoryFeatures);
+    int mismatch = 0;
+    for (int i = 0; i < 2; ++i) {
+        // UV follows 384 padded luma rows of 640 bytes in the original NV12 buffer.
+        const VkSubresourceLayout plane = { .rowPitch = 640, .offset = i * 640 * 384 };
+        const VkImageDrmFormatModifierExplicitCreateInfoEXT layout = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+            .drmFormatModifier = modifier,
+            .drmFormatModifierPlaneCount = 1,
+            .pPlaneLayouts = &plane,
+        };
+        const VkExternalMemoryImageCreateInfo handle = {
+            .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
+            .pNext = &layout, .handleTypes = ext.handleType,
+        };
+        const VkImageCreateInfo create = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .pNext = external ? (const void *)&handle : (const void *)&layout,
+            .imageType = query.type, .format = format, .extent = {320, 180, 1},
+            .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = query.tiling, .usage = query.usage, .sharingMode = mod.sharingMode,
+        };
+        VkImage image;
+        VkResult rc = vkCreateImage(device, &create, NULL, &image);
+        if (i && rc == VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT) {
+            puts("Nonzero offset explicitly rejected");
+            continue;
+        }
+        CHECK(rc);
+        const VkImageSubresource sub = { .aspectMask = VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT };
+        VkSubresourceLayout out;
+        vkGetImageSubresourceLayout(device, image, &sub, &out);
+        const VkImageMemoryRequirementsInfo2 info = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2, .image = image,
+        };
+        VkMemoryDedicatedRequirements ded = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS,
+        };
+        VkMemoryRequirements2 req = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2, .pNext = &ded,
+        };
+        vkGetImageMemoryRequirements2(device, &info, &req);
+        const VkDeviceSize bytes = req.memoryRequirements.size;
+        int outside = out.offset > bytes || out.size > bytes - out.offset;
+        printf("input=%" PRIu64 " offset=%" PRIu64 " pitch=%" PRIu64 " size=%" PRIu64
+               " end=%" PRIu64 " required=%" PRIu64 " dedicated=%u/%u %s\n",
+               plane.offset, out.offset, out.rowPitch, out.size, out.offset + out.size,
+               bytes, ded.requiresDedicatedAllocation, ded.prefersDedicatedAllocation,
+               outside ? "OUTSIDE" : out.offset != plane.offset ? "OFFSET_CHANGED" : "OK");
+        mismatch |= outside || out.offset != plane.offset;
+        vkDestroyImage(device, image, NULL);
+    }
+    return mismatch;
+}
+
+int main(void)
+{
+    VkInstance instance;
+    const VkApplicationInfo app = {
+        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_2,
+    };
+    const VkInstanceCreateInfo instance_info = {
+        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
+    };
+    CHECK(vkCreateInstance(&instance_info, NULL, &instance));
+    VkPhysicalDevice gpu = select_gpu(instance);
+    const char *extensions[] = {
+        VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
+        VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+        VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+    };
+    const float priority = 1.0f;
+    const VkDeviceQueueCreateInfo queue = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+        .queueFamilyIndex = 0, .queueCount = 1, .pQueuePriorities = &priority,
+    };
+    const VkDeviceCreateInfo device_info = {
+        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+        .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue,
+        .enabledExtensionCount = sizeof(extensions) / sizeof(*extensions),
+        .ppEnabledExtensionNames = extensions,
+    };
+    VkDevice device;
+    CHECK(vkCreateDevice(gpu, &device_info, NULL, &device));
+    check_modifier(gpu);
+    int mismatch = test(gpu, device, 1);
+    mismatch |= test(gpu, device, 0);
+    vkDestroyDevice(device, NULL);
+    vkDestroyInstance(instance, NULL);
+    return mismatch;
+}

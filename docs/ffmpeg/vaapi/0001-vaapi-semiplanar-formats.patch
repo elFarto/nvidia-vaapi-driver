@@ -1,0 +1,58 @@
+--- a/libavcodec/vaapi_decode.c
++++ b/libavcodec/vaapi_decode.c
+@@ -278,6 +278,26 @@
+ } vaapi_format_map[] = {
+ #define MAP(va, av) { VA_FOURCC_ ## va, AV_PIX_FMT_ ## av }
++#ifndef VA_FOURCC_P208
++#define VA_FOURCC_P208 VA_FOURCC('P', '2', '0', '8')
++#endif
++    MAP(P208, NV16),
++#ifndef VA_FOURCC_P210
++#define VA_FOURCC_P210 VA_FOURCC('P', '2', '1', '0')
++#endif
++    MAP(P210, P210),
++#ifndef VA_FOURCC_P212
++#define VA_FOURCC_P212 VA_FOURCC('P', '2', '1', '2')
++#endif
++    MAP(P212, P212),
++#ifndef VA_FOURCC_P410
++#define VA_FOURCC_P410 VA_FOURCC('P', '4', '1', '0')
++#endif
++    MAP(P410, P410),
++#ifndef VA_FOURCC_P412
++#define VA_FOURCC_P412 VA_FOURCC('P', '4', '1', '2')
++#endif
++    MAP(P412, P412),
+     // 4:0:0
+     MAP(Y800, GRAY8),
+     // 4:2:0
+     MAP(NV12, NV12),
+--- a/libavutil/hwcontext_vaapi.c
++++ b/libavutil/hwcontext_vaapi.c
+@@ -127,6 +127,26 @@
+ // The map fourcc <-> pix_fmt isn't bijective because of the annoying U/V
+ // plane swap cases.  The frame handling below tries to hide these.
+ static const VAAPIFormatDescriptor vaapi_format_map[] = {
++#ifndef VA_FOURCC_P208
++#define VA_FOURCC_P208 VA_FOURCC('P', '2', '0', '8')
++#endif
++    MAP(P208, YUV422, NV16, 0),
++#ifndef VA_FOURCC_P210
++#define VA_FOURCC_P210 VA_FOURCC('P', '2', '1', '0')
++#endif
++    MAP(P210, YUV422_10, P210, 0),
++#ifndef VA_FOURCC_P212
++#define VA_FOURCC_P212 VA_FOURCC('P', '2', '1', '2')
++#endif
++    MAP(P212, YUV422_12, P212, 0),
++#ifndef VA_FOURCC_P410
++#define VA_FOURCC_P410 VA_FOURCC('P', '4', '1', '0')
++#endif
++    MAP(P410, YUV444_10, P410, 0),
++#ifndef VA_FOURCC_P412
++#define VA_FOURCC_P412 VA_FOURCC('P', '4', '1', '2')
++#endif
++    MAP(P412, YUV444_12, P412, 0),
+     MAP(NV12, YUV420,  NV12,    0),
+ #ifdef VA_FOURCC_I420
+     MAP(I420, YUV420,  YUV420P, 0),

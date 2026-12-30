@@ -1,16 +1,11 @@
 #!/bin/sh
-
-#make sure we use our driver
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 export LIBVA_DRIVER_NAME=nvidia
-#export LIBVA_DRIVERS_PATH=$(dirname $(realpath $0))/build
-
-#enable our logging
-export NVD_LOG=1
-
-#--hwdec=vaapi-copy is needed as NVDEC/Cuda has no support for DMA-BUF currently, so buffers need to be copied back to the CPU
-#--hwdec-codecs=all FFMpeg will only use hardware decoding for specific codecs, this overrides that
-#--vd-lavc-check-hw-profile=no FFMpeg will only use hardware decoding for specific profiles of some codec, this overrides that
-
-#mpv -v --hwdec=vaapi-copy --hwdec-codecs=all --vd-lavc-check-hw-profile=no $@
-#mpv -v -v --msg-level=all=debug --hwdec=vaapi --hwdec-codecs=all --vd-lavc-check-hw-profile=no $@
-mpv -v --msg-color=no --msg-level=all=debug --hwdec=vaapi --gpu-debug --hwdec-codecs=all --vd-lavc-check-hw-profile=no "$@"
+export LIBVA_DRIVERS_PATH="${BUILD_DIR:-$root/build}"
+export NVD_LOG="${NVD_LOG:-debug}"
+if [ ! -f "$LIBVA_DRIVERS_PATH/nvidia_drv_video.so" ]; then
+    echo "Missing local driver in $LIBVA_DRIVERS_PATH. Build it with Meson first." >&2
+    exit 1
+fi
+exec mpv -v --hwdec=vaapi --hwdec-codecs=all "$@"

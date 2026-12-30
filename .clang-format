@@ -1,0 +1,22 @@
+# Project C formatting rules.
+BasedOnStyle: LLVM
+Language: C
+
+ColumnLimit: 160
+
+# Indent with tabs, displayed as 3 spaces wide.
+IndentWidth: 3
+TabWidth: 3
+UseTab: Never
+
+# Match the existing surrounding style.
+BreakBeforeBraces: Attach
+PointerAlignment: Left
+AlignAfterOpenBracket: Align
+BreakBeforeBinaryOperators: None
+AlignEscapedNewlines: Left
+IndentCaseLabels: true
+AllowShortFunctionsOnASingleLine: None
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+SortIncludes: CaseSensitive

@@ -1,0 +1,2 @@
+# Empty context lines in unified diffs contain a space.
+docs/ffmpeg/vc1/*.patch whitespace=-blank-at-eol

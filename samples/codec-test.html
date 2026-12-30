@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NVDEC VA-API codec test</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 24px;
+    background: #111;
+    color: #e8e8e8;
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  main { max-width: 1080px; margin: 0 auto; }
+  h1 { margin: 0 0 6px; font-size: 22px; font-weight: 600; }
+  .hint { margin: 0 0 18px; color: #aaa; max-width: 900px; }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 14px;
+    padding: 12px;
+    margin-bottom: 14px;
+    background: #1a1a1a;
+    border: 1px solid #333;
+    border-radius: 8px;
+  }
+  label { display: inline-flex; align-items: center; gap: 6px; color: #ccc; }
+  select, button {
+    background: #252525;
+    color: #eee;
+    border: 1px solid #444;
+    border-radius: 6px;
+    padding: 7px 10px;
+    font: inherit;
+  }
+  select { flex: 1 1 320px; min-width: 260px; }
+  button { cursor: pointer; }
+  button:hover { background: #333; border-color: #666; }
+  input[type=checkbox] { accent-color: #5b9dff; }
+  video {
+    display: block;
+    width: 100%;
+    max-height: 70vh;
+    background: #000;
+    border: 1px solid #333;
+    border-radius: 8px;
+  }
+  .status {
+    display: grid;
+    grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+    gap: 14px;
+    margin-top: 14px;
+  }
+  @media (max-width: 780px) {
+    .status { grid-template-columns: 1fr; }
+  }
+  .panel {
+    background: #1a1a1a;
+    border: 1px solid #333;
+    border-radius: 8px;
+    padding: 12px 14px;
+    min-width: 0;
+  }
+  dl {
+    display: grid;
+    grid-template-columns: 92px minmax(0, 1fr);
+    gap: 5px 10px;
+    margin: 0;
+  }
+  dt { color: #888; }
+  dd { margin: 0; overflow-wrap: anywhere; }
+  #error.bad { color: #ff8080; font-weight: 600; }
+  #eventlog {
+    margin: 10px 0 0;
+    padding: 8px;
+    min-height: 96px;
+    max-height: 180px;
+    overflow: auto;
+    background: #101010;
+    border: 1px solid #2c2c2c;
+    border-radius: 6px;
+    color: #b8d7ff;
+    font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    white-space: pre-wrap;
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>NVDEC VA-API codec test</h1>
+  <p class="hint">
+    Pick a codec/profile sample, press play, and confirm both the picture and the
+    driver logs (<code>NVD_LOG=debug</code> should show <code>VA-API frame pts=</code>).
+    The H.264/HEVC/VP8/VP9/AV1 entries are the browser playback targets; the
+    MPEG-2/MPEG-4/H.263/VC-1 entries are legacy driver profiles and may be
+    rejected by Firefox itself. Selecting an entry loads and starts it when
+    Autoplay is checked.
+  </p>
+
+  <div class="controls">
+    <label for="codec">Sample</label>
+    <select id="codec">
+      <optgroup label="H.264 / AVC">
+        <option value="h264-constrained-baseline.mp4">H.264 Constrained Baseline — 8-bit 4:2:0</option>
+        <option value="h264-main.mp4">H.264 Main — 8-bit 4:2:0</option>
+        <option value="h264-high.mp4" selected>H.264 High — 8-bit 4:2:0</option>
+        <option value="h264-high10.mp4">H.264 High 10 — 10-bit 4:2:0</option>
+        <option value="h264-high422.mp4">H.264 High 4:2:2 — 8-bit 4:2:2</option>
+      </optgroup>
+      <optgroup label="HEVC / H.265">
+        <option value="hevc-8-main.mp4">HEVC Main — 8-bit 4:2:0</option>
+        <option value="hevc-10-main10.mp4">HEVC Main 10 — 10-bit 4:2:0</option>
+        <option value="hevc-12-main12.mp4">HEVC Main 12 — 12-bit 4:2:0</option>
+        <option value="hevc-422-10.mp4">HEVC Main 4:2:2 10 — 10-bit 4:2:2</option>
+        <option value="hevc-422-12.mp4">HEVC Main 4:2:2 12 — 12-bit 4:2:2</option>
+      </optgroup>
+      <optgroup label="VP8">
+        <option value="vp8-8.webm">VP8 — 8-bit 4:2:0</option>
+      </optgroup>
+      <optgroup label="VP9">
+        <option value="vp9-8.mp4">VP9 Profile 0 — 8-bit 4:2:0</option>
+        <option value="vp9-10.mp4">VP9 Profile 2 — 10-bit 4:2:0</option>
+        <option value="vp9-12.webm">VP9 Profile 2 — 12-bit 4:2:0</option>
+      </optgroup>
+      <optgroup label="AV1">
+        <option value="av1-8-main.mp4">AV1 Main — 8-bit 4:2:0</option>
+        <option value="av1-10-main10.mp4">AV1 Main — 10-bit 4:2:0</option>
+      </optgroup>
+      <optgroup label="Legacy VA-API codecs">
+        <option value="mpeg2-main.mp4">MPEG-2 Main — 8-bit 4:2:0</option>
+        <option value="mpeg4-simple.mp4">MPEG-4 Simple — 8-bit 4:2:0</option>
+        <option value="mpeg4-asp.mp4">MPEG-4 Advanced Simple — 8-bit 4:2:0</option>
+        <option value="h263-baseline.3gp">H.263 Baseline — 8-bit 4:2:0</option>
+        <option value="vc1-advanced.mp4">VC-1 Advanced — 8-bit 4:2:0</option>
+      </optgroup>
+    </select>
+    <button type="button" id="prev" title="Previous sample">Previous</button>
+    <button type="button" id="next" title="Next sample">Next</button>
+    <button type="button" id="reload" title="Reload selected sample">Reload</button>
+    <label><input type="checkbox" id="autoplay" checked> Autoplay</label>
+    <label><input type="checkbox" id="muted" checked> Muted</label>
+    <label><input type="checkbox" id="loop"> Loop</label>
+  </div>
+
+  <video id="video" controls playsinline preload="metadata"></video>
+
+  <div class="status">
+    <div class="panel">
+      <dl>
+        <dt>Selected</dt><dd id="selected">—</dd>
+        <dt>Source</dt><dd id="source">—</dd>
+        <dt>State</dt><dd id="state">—</dd>
+        <dt>Video</dt><dd id="dimensions">—</dd>
+        <dt>Time</dt><dd id="time">—</dd>
+        <dt>Frames</dt><dd id="frames">—</dd>
+        <dt>Error</dt><dd id="error">none</dd>
+      </dl>
+    </div>
+    <div class="panel">
+      <strong>Events</strong>
+      <pre id="eventlog"></pre>
+    </div>
+  </div>
+</main>
+
+<script>
+const video = document.getElementById("video");
+const select = document.getElementById("codec");
+const autoplay = document.getElementById("autoplay");
+const muted = document.getElementById("muted");
+const loop = document.getElementById("loop");
+const prev = document.getElementById("prev");
+const next = document.getElementById("next");
+const reload = document.getElementById("reload");
+const selectedEl = document.getElementById("selected");
+const sourceEl = document.getElementById("source");
+const stateEl = document.getElementById("state");
+const dimensionsEl = document.getElementById("dimensions");
+const timeEl = document.getElementById("time");
+const framesEl = document.getElementById("frames");
+const errorEl = document.getElementById("error");
+const logEl = document.getElementById("eventlog");
+
+const readyNames = ["nothing", "metadata", "current data", "future data", "enough data"];
+const errorNames = {
+  1: "MEDIA_ERR_ABORTED",
+  2: "MEDIA_ERR_NETWORK",
+  3: "MEDIA_ERR_DECODE",
+  4: "MEDIA_ERR_SRC_NOT_SUPPORTED",
+};
+
+function log(message) {
+  const stamp = new Date().toLocaleTimeString([], { hour12: false });
+  const lines = (logEl.textContent ? logEl.textContent.split("\n") : []);
+  lines.push(`${stamp} ${message}`);
+  logEl.textContent = lines.slice(-80).join("\n");
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+function updateStatus() {
+  const quality = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : null;
+  const duration = Number.isFinite(video.duration) ? video.duration : null;
+  dimensionsEl.textContent = video.videoWidth ? `${video.videoWidth} × ${video.videoHeight}` : "—";
+  timeEl.textContent = duration === null
+    ? `${video.currentTime.toFixed(2)} s`
+    : `${video.currentTime.toFixed(2)} / ${duration.toFixed(2)} s`;
+  stateEl.textContent =
+    `${readyNames[video.readyState] || video.readyState}, ` +
+    `${video.paused ? "paused" : "playing"}${video.ended ? ", ended" : ""}` +
+    `${video.seeking ? ", seeking" : ""}`;
+  framesEl.textContent = quality
+    ? `${quality.totalVideoFrames} total, ${quality.droppedVideoFrames} dropped`
+    : "—";
+  if (video.error) {
+    const code = errorNames[video.error.code] || `code ${video.error.code}`;
+    errorEl.textContent = `${code}${video.error.message ? `: ${video.error.message}` : ""}`;
+    errorEl.className = "bad";
+  } else {
+    errorEl.textContent = "none";
+    errorEl.className = "";
+  }
+}
+
+function resetSelection() {
+  const option = select.options[select.selectedIndex];
+  selectedEl.textContent = option.textContent;
+  sourceEl.textContent = `videos/${option.value}`;
+  logEl.textContent = "";
+}
+
+function loadSelected(shouldPlay) {
+  const option = select.options[select.selectedIndex];
+  resetSelection();
+  video.pause();
+  video.loop = loop.checked;
+  video.muted = muted.checked;
+  video.src = `videos/${option.value}`;
+  video.load();
+  updateStatus();
+  log(`load ${option.value} (loop=${loop.checked}, muted=${muted.checked})`);
+  if (shouldPlay) {
+    const playing = video.play();
+    if (playing) {
+      playing.catch((error) => {
+        if (error.name !== "AbortError") {
+          log(`play() rejected: ${error.name}: ${error.message}`);
+          updateStatus();
+        }
+      });
+    }
+  }
+}
+
+video.addEventListener("loadedmetadata", () => {
+  updateStatus();
+  const duration = Number.isFinite(video.duration) ? `${video.duration.toFixed(2)} s` : "unknown";
+  log(`loadedmetadata ${video.videoWidth}x${video.videoHeight}, ${duration}`);
+});
+video.addEventListener("loadeddata", () => { updateStatus(); log("loadeddata"); });
+video.addEventListener("canplay", () => { updateStatus(); log("canplay"); });
+video.addEventListener("playing", () => { updateStatus(); log("playing"); });
+video.addEventListener("waiting", () => { updateStatus(); log("waiting"); });
+video.addEventListener("stalled", () => { updateStatus(); log("stalled"); });
+video.addEventListener("ended", () => { updateStatus(); log("ended"); });
+video.addEventListener("error", () => {
+  updateStatus();
+  const error = video.error;
+  const detail = error
+    ? `${errorNames[error.code] || error.code}${error.message ? `: ${error.message}` : ""}`
+    : "unknown";
+  log(`error ${detail}`);
+});
+
+select.addEventListener("change", () => loadSelected(autoplay.checked));
+prev.addEventListener("click", () => {
+  select.selectedIndex = (select.selectedIndex + select.options.length - 1) % select.options.length;
+  loadSelected(autoplay.checked);
+});
+next.addEventListener("click", () => {
+  select.selectedIndex = (select.selectedIndex + 1) % select.options.length;
+  loadSelected(autoplay.checked);
+});
+reload.addEventListener("click", () => loadSelected(true));
+muted.addEventListener("change", () => { video.muted = muted.checked; });
+loop.addEventListener("change", () => { video.loop = loop.checked; });
+
+setInterval(updateStatus, 250);
+loadSelected(autoplay.checked);
+</script>
+</body>
+</html>

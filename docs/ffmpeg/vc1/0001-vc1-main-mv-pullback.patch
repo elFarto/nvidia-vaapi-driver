@@ -1,0 +1,107 @@
+From ce67906b136a47fb2c5c244e51cead05736dace1 Mon Sep 17 00:00:00 2001
+From: Stephen <elfarto@elfarto.com>
+Date: Mon, 21 Dec 2026 09:58:26 +0000
+Subject: [PATCH 1/2] avcodec/vc1: pull back Main Profile co-located MVs before
+ scaling
+
+SMPTE ST 421:2013, 8.4.5.4, Figure 68 limits the full-pel position
+on an 8-sample grid while retaining the two fractional bits. Apply
+this when reading the future anchor so both directions use the same
+adjusted vector. The existing post-scaling limits are still needed.
+
+This changes seven B pictures in fate-vc1test_smm0005. All 24 frames
+now match the NV12 output of an NVIDIA RTX 5070 byte for byte.
+---
+ libavcodec/vc1_pred.c          | 18 ++++++++++++++----
+ libavcodec/vc1_pred.h          |  9 +++++++++
+ tests/ref/fate/vc1test_smm0005 | 14 +++++++-------
+ 3 files changed, 30 insertions(+), 11 deletions(-)
+
+diff --git a/libavcodec/vc1_pred.c b/libavcodec/vc1_pred.c
+index 1ac8f61..2e0c912 100644
+--- a/libavcodec/vc1_pred.c
++++ b/libavcodec/vc1_pred.c
+@@ -691,6 +691,7 @@ void ff_vc1_pred_b_mv(VC1Context *v, int dmv_x[2], int dmv_y[2],
+                       int direct, int mvtype)
+ {
+     MpegEncContext *s = &v->s;
++    int mx, my;
+     int xy, wrap;
+     int px, py;
+     int sum;
+@@ -722,10 +723,19 @@ void ff_vc1_pred_b_mv(VC1Context *v, int dmv_x[2], int dmv_y[2],
+     if (direct && s->next_pic.ptr->field_picture)
+         av_log(s->avctx, AV_LOG_WARNING, "Mixed frame/field direct mode not supported\n");
+ 
+-    s->mv[0][0][0] = scale_mv(s->next_pic.motion_val[1][xy][0], v->bfraction, 0, s->quarter_sample);
+-    s->mv[0][0][1] = scale_mv(s->next_pic.motion_val[1][xy][1], v->bfraction, 0, s->quarter_sample);
+-    s->mv[1][0][0] = scale_mv(s->next_pic.motion_val[1][xy][0], v->bfraction, 1, s->quarter_sample);
+-    s->mv[1][0][1] = scale_mv(s->next_pic.motion_val[1][xy][1], v->bfraction, 1, s->quarter_sample);
++    /* Apply the Main Profile pullback on read, before temporal scaling
++     * (ST 421:2013, 8.4.5.4). Non-direct MBs also use these predictors. */
++    mx = s->next_pic.motion_val[1][xy][0];
++    my = s->next_pic.motion_val[1][xy][1];
++    if (v->profile == PROFILE_MAIN) {
++        mx = vc1_pullback_mv(mx, s->mb_x, s->mb_width);
++        my = vc1_pullback_mv(my, s->mb_y, s->mb_height);
++    }
++
++    s->mv[0][0][0] = scale_mv(mx, v->bfraction, 0, s->quarter_sample);
++    s->mv[0][0][1] = scale_mv(my, v->bfraction, 0, s->quarter_sample);
++    s->mv[1][0][0] = scale_mv(mx, v->bfraction, 1, s->quarter_sample);
++    s->mv[1][0][1] = scale_mv(my, v->bfraction, 1, s->quarter_sample);
+ 
+     /* Pullback predicted motion vectors as specified in 8.4.5.4 */
+     s->mv[0][0][0] = av_clip(s->mv[0][0][0], -60 - (s->mb_x << 6), (s->mb_width  << 6) - 4 - (s->mb_x << 6));
+diff --git a/libavcodec/vc1_pred.h b/libavcodec/vc1_pred.h
+index ff894e0..d245c5a 100644
+--- a/libavcodec/vc1_pred.h
++++ b/libavcodec/vc1_pred.h
+@@ -36,6 +36,15 @@ void ff_vc1_pred_b_mv(VC1Context *v, int dmv_x[2], int dmv_y[2],
+ void ff_vc1_pred_b_mv_intfi(VC1Context *v, int n, int *dmv_x, int *dmv_y,
+                             int mv1, int *pred_flag);
+ 
++/* SMPTE ST 421:2013, Fig. 68. Pull back the full-pel position on
++ * the 8-sample grid without losing the fractional part of the MV. */
++static inline int vc1_pullback_mv(int mv, int mb, int count)
++{
++    int pos = 8 * mb + (mv >> 2);
++
++    return mv + 4 * (av_clip(pos, -8, 8 * count) - pos);
++}
++
+ static av_always_inline int scale_mv(int value, int bfrac, int inv, int qs)
+ {
+     int n = bfrac;
+diff --git a/tests/ref/fate/vc1test_smm0005 b/tests/ref/fate/vc1test_smm0005
+index 0c189ca..d923ebc 100644
+--- a/tests/ref/fate/vc1test_smm0005
++++ b/tests/ref/fate/vc1test_smm0005
+@@ -12,18 +12,18 @@
+ 0,          6,          6,        1,   518400, 0xf770b86b
+ 0,          7,          7,        1,   518400, 0xb1ec5f47
+ 0,          8,          8,        1,   518400, 0xee591da8
+-0,          9,          9,        1,   518400, 0x18046c55
++0,          9,          9,        1,   518400, 0x530d6bab
+ 0,         10,         10,        1,   518400, 0xcfe7bb62
+-0,         11,         11,        1,   518400, 0x260e7ecd
++0,         11,         11,        1,   518400, 0x5a3480ac
+ 0,         12,         12,        1,   518400, 0x3a3034cc
+-0,         13,         13,        1,   518400, 0xee7800dd
++0,         13,         13,        1,   518400, 0x2c27f504
+ 0,         14,         14,        1,   518400, 0xdc4176b4
+-0,         15,         15,        1,   518400, 0x7bb037db
++0,         15,         15,        1,   518400, 0x14f9ab49
+ 0,         16,         16,        1,   518400, 0x4d4721d1
+-0,         17,         17,        1,   518400, 0xbd5cc3b4
++0,         17,         17,        1,   518400, 0x2219d44c
+ 0,         18,         18,        1,   518400, 0x678acc34
+-0,         19,         19,        1,   518400, 0xb3ffba44
++0,         19,         19,        1,   518400, 0xa46ad41e
+ 0,         20,         20,        1,   518400, 0xda9ebefb
+-0,         21,         21,        1,   518400, 0xb810bc59
++0,         21,         21,        1,   518400, 0x177ecd60
+ 0,         22,         22,        1,   518400, 0xc79fc02d
+ 0,         23,         23,        1,   518400, 0x28d9ad0d
+
+base-commit: 6e7f39589a6f2407bd30dc6aea6a7509143a50b9

@@ -1,0 +1,22 @@
+option('open_gpu_doc', type: 'string', value: 'open-gpu-doc',
+       description: 'Path to NVIDIA open-gpu-doc')
+option('open_gpu_kernel_modules', type: 'string', value: 'open-gpu-kernel-modules',
+       description: 'Path to NVIDIA open-gpu-kernel-modules')
+option('vdpau', type: 'feature', value: 'auto',
+       description: 'Build optional X11 VDPAU tracer and MPEG-1 reference tool')
+
+option('playback_apps', type: 'array', value: [],
+       choices: ['ffmpeg', 'gstreamer', 'firefox', 'chrome'],
+       description: 'Register optional VA playback tests for these applications')
+option('playback_routes', type: 'array', value: ['auto@128'],
+       description: 'NVIDIA minor (or auto) @ DRM render node number, e.g. 0@129,1@128')
+option('playback_envs', type: 'array', value: ['default'],
+       description: 'Named environment sets, e.g. default,split+NVD_SPLIT_PLANES=1')
+option('playback_samples', type: 'array', value: ['h264-ip.h264', 'vp9-inter.ivf', 'av1-inter-8bit.ivf'],
+       description: 'Playback video filenames, or all for the generated inventory')
+
+option('test_groups', type: 'array', value: [],
+       choices: ['fixture', 'compat', 'legacy', 'regression', 'rm', 'fault'],
+       description: 'Additional test suites to register alongside host tests')
+option('test_routes', type: 'array', value: ['auto@128'],
+       description: 'Decoder minor or auto @ DRM render node, optionally followed by +linear')

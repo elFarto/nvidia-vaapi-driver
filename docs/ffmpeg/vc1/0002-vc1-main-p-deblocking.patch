@@ -1,0 +1,492 @@
+From 702308e69e5749b5c15455c993f25180010bbab4 Mon Sep 17 00:00:00 2001
+From: Stephen <elfarto@elfarto.com>
+Date: Mon, 21 Dec 2026 10:01:58 +0000
+Subject: [PATCH 2/2] avcodec/vc1: apply Main Profile P picture deblocking
+ exceptions
+
+SMPTE ST 421:2013, 8.6.4.1 modifies the generic boundary selection
+rules for Main Profile. Carry the first-block exception through the
+delayed loop filter in a spare bit of the per-MB coded block pattern.
+
+For the left edge of block 3, use coding information from blocks 1
+and 3, but retain blocks 2 and 3 for the motion comparison. Treat a
+coded 4x4 transform as selecting both boundary segments, without
+changing the mask for internal edges. Use the range-limited chroma
+vectors for the motion test (8.3.6.5, Figure 62).
+
+This changes 119 frames in fate-wmv3-drm-dec. The resulting 129
+frames match NVDEC. With the preceding MV fix, the entire guitar.wmv
+and bloodyback.wmv streams from samples.ffmpeg.org/V-codecs/WMV9/
+B-frames/ also match the captured output (6655 frames).
+---
+ libavcodec/vc1.h            |   3 +
+ libavcodec/vc1_block.c      |  11 +-
+ libavcodec/vc1_loopfilter.c |  63 +++++-----
+ libavcodec/vc1_mc.c         |  30 ++++-
+ tests/ref/fate/wmv3-drm-dec | 238 ++++++++++++++++++------------------
+ 5 files changed, 192 insertions(+), 153 deletions(-)
+
+diff --git a/libavcodec/vc1.h b/libavcodec/vc1.h
+index 3d55130..497cc0b 100644
+--- a/libavcodec/vc1.h
++++ b/libavcodec/vc1.h
+@@ -35,6 +35,9 @@
+ 
+ #define AC_VLC_BITS 9
+ 
++/* Above the six 4-bit coded block patterns in VC1Context.cbp. */
++#define VC1_FILTER_TOP_LEFT (1U << 24)
++
+ /** Sequence quantizer mode */
+ //@{
+ enum QuantMode {
+diff --git a/libavcodec/vc1_block.c b/libavcodec/vc1_block.c
+index 9984ba1..d862680 100644
+--- a/libavcodec/vc1_block.c
++++ b/libavcodec/vc1_block.c
+@@ -1441,7 +1441,10 @@ static int vc1_decode_p_mb(VC1Context *v)
+                     if (v->rangeredfrm)
+                         for (j = 0; j < 64; j++)
+                             v->block[v->cur_blk_idx][block_map[i]][j] *= 2;
+-                    block_cbp   |= 0xF << (i << 2);
++                    /* Main Profile uses block 1's AC flag for the edge
++                     * between inter blocks 2 and 3 (8.6.4.1, item 2). */
++                    if (v->profile != PROFILE_MAIN || i != 1 || is_coded[i])
++                        block_cbp |= 0xF << (i << 2);
+                     block_intra |= 1 << i;
+                 } else if (is_coded[i]) {
+                     pat = vc1_decode_p_block(v, v->block[v->cur_blk_idx][block_map[i]], i, mquant, ttmb,
+@@ -1477,6 +1480,12 @@ end:
+         ff_vc1_p_overlap_filter(v);
+     vc1_put_blocks_clamped(v, 1);
+ 
++    /* ST 421:2013, 8.6.4.1, item 1. If the picture starts with an
++     * intra block, filter the top and left edges of each 1-MV block.
++     * Keep this decision with the CBP until the filter reaches this MB. */
++    if (v->profile == PROFILE_MAIN && !fourmv && v->mb_type[0])
++        block_cbp |= VC1_FILTER_TOP_LEFT;
++
+     v->cbp[s->mb_x]      = block_cbp;
+     v->ttblk[s->mb_x]    = block_tt;
+     v->is_intra[s->mb_x] = block_intra;
+diff --git a/libavcodec/vc1_loopfilter.c b/libavcodec/vc1_loopfilter.c
+index 1d71d9d..2ba3060 100644
+--- a/libavcodec/vc1_loopfilter.c
++++ b/libavcodec/vc1_loopfilter.c
+@@ -360,6 +360,17 @@ void ff_vc1_i_loop_filter(VC1Context *v)
+     }
+ }
+ 
++/* ST 421:2013, 8.6.4.1, item 3. A coded 4x4 transform selects the
++ * entire 8-sample boundary. Uncoded blocks have no stored transform.
++ * Keep the original subblock pattern for edges within each block. */
++static inline unsigned vc1_edge_cbp(const VC1Context *v, unsigned cbp,
++                                    int ttblk, int block)
++{
++    if (v->profile == PROFILE_MAIN && ((ttblk >> (4 * block)) & 15) == TT_4X4)
++        return 15;
++    return cbp >> (4 * block);
++}
++
+ static av_always_inline void vc1_p_h_loop_filter(VC1Context *v, uint8_t *dest, uint32_t *cbp,
+                                                  uint8_t *is_intra, int16_t (*mv)[2], uint8_t *mv_f,
+                                                  int *ttblk, uint32_t flags, int block_num)
+@@ -378,25 +389,24 @@ static av_always_inline void vc1_p_h_loop_filter(VC1Context *v, uint8_t *dest, u
+         dst = dest + (block_num & 2) * 4 * s->linesize + (block_num & 1) * 8;
+ 
+     if (!(flags & RIGHT_EDGE) || !(block_num & 5)) {
+-        left_is_intra = is_intra[0] & (1 << block_num);
+-
+-        if (block_num > 3) {
+-            right_is_intra = is_intra[1] & (1 << block_num);
+-            right_cbp = cbp[1] >> (block_num * 4);
+-        } else if (block_num & 1) {
+-            right_is_intra = is_intra[1] & (1 << block_num - 1);
+-            right_cbp = cbp[1] >> ((block_num - 1) * 4);
+-        } else {
+-            right_is_intra = is_intra[0] & (1 << block_num + 1);
+-            right_cbp = cbp[0] >> ((block_num + 1) * 4);
+-        }
++        int right_mb = block_num >= 4 || (block_num & 1);
++        int right    = block_num >= 4 ? block_num : (block_num ^ 1);
++        /* 8.6.4.1, item 2: use block 1's coding information instead of
++         * block 2's for the left edge of block 3, but keep the actual
++         * neighbours for the intra and motion vector tests. */
++        int left = v->profile == PROFILE_MAIN && block_num == 2 ? 1 : block_num;
++
++        left_is_intra  = is_intra[0] & (1 << block_num);
++        right_is_intra = is_intra[right_mb] & (1 << right);
+ 
+-        if (left_is_intra || right_is_intra ||
++        if (left_is_intra || right_is_intra || (cbp[right_mb] & VC1_FILTER_TOP_LEFT) ||
+             mv[0][0] != mv[1][0] || mv[0][1] != mv[1][1] ||
+             (v->fcm == ILACE_FIELD && mv_f[0] != mv_f[1]))
+             v->vc1dsp.vc1_h_loop_filter8(dst + 8, linesize, pq);
+         else {
+-            idx = (left_cbp | (right_cbp >> 1)) & 5;
++            unsigned edge = vc1_edge_cbp(v, cbp[0], ttblk[0], left);
++            right_cbp = vc1_edge_cbp(v, cbp[right_mb], ttblk[right_mb], right);
++            idx = (edge | (right_cbp >> 1)) & 5;
+             if (idx & 1)
+                 v->vc1dsp.vc1_h_loop_filter4(dst + 4 * linesize + 8, linesize, pq);
+             if (idx & 4)
+@@ -431,27 +441,22 @@ void vc1_p_v_loop_filter(VC1Context *v, uint8_t *dest, const uint32_t *cbp,
+     else
+         dst = dest + (block_num & 2) * 4 * s->linesize + (block_num & 1) * 8;
+ 
+-    if(!(flags & BOTTOM_EDGE) || block_num < 2) {
+-        top_is_intra = is_intra[0] & (1 << block_num);
++    if (!(flags & BOTTOM_EDGE) || block_num < 2) {
++        int bottom_mb = block_num >= 2 ? s->mb_stride : 0;
++        int bottom    = block_num >= 4 ? block_num : (block_num ^ 2);
+ 
+-        if (block_num > 3) {
+-            bottom_is_intra = is_intra[s->mb_stride] & (1 << block_num);
+-            bottom_cbp = cbp[s->mb_stride] >> (block_num * 4);
+-        } else if (block_num < 2) {
+-            bottom_is_intra = is_intra[0] & (1 << block_num + 2);
+-            bottom_cbp = cbp[0] >> ((block_num + 2) * 4);
+-        } else {
+-            bottom_is_intra = is_intra[s->mb_stride] & (1 << block_num - 2);
+-            bottom_cbp = cbp[s->mb_stride] >> ((block_num - 2) * 4);
+-        }
++        top_is_intra    = is_intra[0] & (1 << block_num);
++        bottom_is_intra = is_intra[bottom_mb] & (1 << bottom);
+ 
+-        if (top_is_intra || bottom_is_intra ||
++        if (top_is_intra || bottom_is_intra || (cbp[bottom_mb] & VC1_FILTER_TOP_LEFT) ||
+             mv[0][0] != mv[block_num > 3 ? s->mb_stride : s->b8_stride][0] ||
+             mv[0][1] != mv[block_num > 3 ? s->mb_stride : s->b8_stride][1] ||
+             (v->fcm == ILACE_FIELD && mv_f[0] != mv_f[block_num > 3 ? s->mb_stride : s->b8_stride]))
+             v->vc1dsp.vc1_v_loop_filter8(dst + 8 * linesize, linesize, pq);
+         else {
+-            idx = (top_cbp | (bottom_cbp >> 2)) & 3;
++            unsigned edge = vc1_edge_cbp(v, cbp[0], ttblk[0], block_num);
++            bottom_cbp = vc1_edge_cbp(v, cbp[bottom_mb], ttblk[bottom_mb], bottom);
++            idx = (edge | (bottom_cbp >> 2)) & 3;
+             if (idx & 1)
+                 v->vc1dsp.vc1_v_loop_filter4(dst + 8 * linesize + 4, linesize, pq);
+             if (idx & 2)
+@@ -1157,7 +1162,7 @@ void vc1_b_v_intfi_loop_filter(VC1Context *v, uint8_t *dest, const uint32_t *cbp
+     else
+         dst = dest + (block_num & 2) * 4 * s->linesize + (block_num & 1) * 8;
+ 
+-    if(!(flags & BOTTOM_EDGE) || block_num < 2)
++    if (!(flags & BOTTOM_EDGE) || block_num < 2)
+         v->vc1dsp.vc1_v_loop_filter8(dst + 8 * linesize, linesize, pq);
+ 
+     tt = ttblk[0] >> (block_num * 4) & 0xf;
+diff --git a/libavcodec/vc1_mc.c b/libavcodec/vc1_mc.c
+index db19d95..c00330f 100644
+--- a/libavcodec/vc1_mc.c
++++ b/libavcodec/vc1_mc.c
+@@ -31,6 +31,18 @@
+ #include "mathops.h"
+ #include "mpegvideo.h"
+ #include "vc1.h"
++#include "vc1_pred.h"
++
++/* ST 421:2013, 8.6.4.1, item 4. For deblocking, Main Profile uses
++ * the chroma vectors after FASTUVMC rounding and the range adjustment
++ * in Figure 62. The latter uses the same grid as Figure 68. */
++static inline void store_main_chroma_mv(VC1Context *v, int mx, int my)
++{
++    const MpegEncContext *s = &v->s;
++
++    v->luma_mv[s->mb_x][0] = vc1_pullback_mv(mx, s->mb_x, s->mb_width);
++    v->luma_mv[s->mb_x][1] = vc1_pullback_mv(my, s->mb_y, s->mb_height);
++}
+ 
+ static av_always_inline void vc1_scale_luma(uint8_t *srcY,
+                                             int k, int linesize)
+@@ -203,8 +215,10 @@ void ff_vc1_mc_1mv(VC1Context *v, int dir)
+ 
+     uvmx = (mx + ((mx & 3) == 3)) >> 1;
+     uvmy = (my + ((my & 3) == 3)) >> 1;
+-    v->luma_mv[s->mb_x][0] = uvmx;
+-    v->luma_mv[s->mb_x][1] = uvmy;
++    if (v->profile != PROFILE_MAIN) {
++        v->luma_mv[s->mb_x][0] = uvmx;
++        v->luma_mv[s->mb_x][1] = uvmy;
++    }
+ 
+     if (v->field_mode &&
+         v->cur_field_type != v->ref_field_type[dir]) {
+@@ -217,6 +231,9 @@ void ff_vc1_mc_1mv(VC1Context *v, int dir)
+         uvmx = uvmx + ((uvmx < 0) ? (uvmx & 1) : -(uvmx & 1));
+         uvmy = uvmy + ((uvmy < 0) ? (uvmy & 1) : -(uvmy & 1));
+     }
++    if (v->profile == PROFILE_MAIN)
++        store_main_chroma_mv(v, uvmx, uvmy);
++
+     if (!dir) {
+         if (v->field_mode && (v->cur_field_type != v->ref_field_type[dir]) && v->second_field) {
+             srcY = s->cur_pic.data[0];
+@@ -674,13 +691,18 @@ void ff_vc1_mc_4mv_chroma(VC1Context *v, int dir)
+     uvmx = (tx + ((tx & 3) == 3)) >> 1;
+     uvmy = (ty + ((ty & 3) == 3)) >> 1;
+ 
+-    v->luma_mv[s->mb_x][0] = uvmx;
+-    v->luma_mv[s->mb_x][1] = uvmy;
++    if (v->profile != PROFILE_MAIN) {
++        v->luma_mv[s->mb_x][0] = uvmx;
++        v->luma_mv[s->mb_x][1] = uvmy;
++    }
+ 
+     if (v->fastuvmc) {
+         uvmx = uvmx + ((uvmx < 0) ? (uvmx & 1) : -(uvmx & 1));
+         uvmy = uvmy + ((uvmy < 0) ? (uvmy & 1) : -(uvmy & 1));
+     }
++    if (v->profile == PROFILE_MAIN)
++        store_main_chroma_mv(v, uvmx, uvmy);
++
+     // Field conversion bias
+     if (v->cur_field_type != chroma_ref_type)
+         uvmy += 2 - 4 * chroma_ref_type;
+diff --git a/tests/ref/fate/wmv3-drm-dec b/tests/ref/fate/wmv3-drm-dec
+index d802b5e..194b989 100644
+--- a/tests/ref/fate/wmv3-drm-dec
++++ b/tests/ref/fate/wmv3-drm-dec
+@@ -12,123 +12,123 @@
+ 0,         34,         34,        1,    84480, 0xabf7c25d
+ 0,         35,         35,        1,    84480, 0x912600ee
+ 0,         36,         36,        1,    84480, 0x7ee7c70b
+-0,         37,         37,        1,    84480, 0x09c5b0d1
+-0,         38,         38,        1,    84480, 0x6dbe6c0c
+-0,         39,         39,        1,    84480, 0x0fe0a120
+-0,         40,         40,        1,    84480, 0x2352d3a2
+-0,         41,         41,        1,    84480, 0xb22ce92e
+-0,         42,         42,        1,    84480, 0x31db0099
+-0,         43,         43,        1,    84480, 0xad2dd73a
+-0,         44,         44,        1,    84480, 0xb9af8e20
+-0,         45,         45,        1,    84480, 0x7b956549
+-0,         46,         46,        1,    84480, 0x3f774b87
+-0,         47,         47,        1,    84480, 0x824a23a3
+-0,         48,         48,        1,    84480, 0x4469a8d8
+-0,         49,         49,        1,    84480, 0xc80c7a0a
+-0,         50,         50,        1,    84480, 0xcf958549
+-0,         51,         51,        1,    84480, 0x449746e3
+-0,         52,         52,        1,    84480, 0xbac66a82
+-0,         53,         53,        1,    84480, 0x99e85855
+-0,         54,         54,        1,    84480, 0xa4a17d17
+-0,         55,         55,        1,    84480, 0xe29c7587
+-0,         56,         56,        1,    84480, 0x551de592
+-0,         57,         57,        1,    84480, 0xe0877bce
+-0,         58,         58,        1,    84480, 0x9660eb35
+-0,         59,         59,        1,    84480, 0x0a34b644
+-0,         60,         60,        1,    84480, 0x352919f0
+-0,         61,         61,        1,    84480, 0xef56ce27
+-0,         62,         62,        1,    84480, 0x030fe862
+-0,         63,         63,        1,    84480, 0x2eba33e2
+-0,         64,         64,        1,    84480, 0x242de401
+-0,         65,         65,        1,    84480, 0xbadd61ca
+-0,         66,         66,        1,    84480, 0x2060465b
+-0,         67,         67,        1,    84480, 0x256e6965
+-0,         68,         68,        1,    84480, 0x243b7084
+-0,         69,         69,        1,    84480, 0x8b3c0b47
+-0,         70,         70,        1,    84480, 0xc174a9af
+-0,         71,         71,        1,    84480, 0xb6d48686
+-0,         72,         72,        1,    84480, 0xa3dd1871
+-0,         73,         73,        1,    84480, 0x04cdcaf7
+-0,         74,         74,        1,    84480, 0x55f89c94
+-0,         75,         75,        1,    84480, 0xda657032
+-0,         76,         76,        1,    84480, 0x38ba7698
+-0,         77,         77,        1,    84480, 0x4d03a7f2
+-0,         78,         78,        1,    84480, 0x115d9035
+-0,         79,         79,        1,    84480, 0x24c6acc6
+-0,         80,         80,        1,    84480, 0xdd2bbcae
+-0,         81,         81,        1,    84480, 0xb4fee0b9
+-0,         82,         82,        1,    84480, 0xc51c14e0
+-0,         83,         83,        1,    84480, 0xfb7737de
+-0,         84,         84,        1,    84480, 0x38675fb0
+-0,         85,         85,        1,    84480, 0x4752c710
+-0,         86,         86,        1,    84480, 0xfeb7491b
+-0,         87,         87,        1,    84480, 0xaa248122
+-0,         88,         88,        1,    84480, 0x9a4af87c
+-0,         89,         89,        1,    84480, 0xedcf09df
+-0,         90,         90,        1,    84480, 0x563a05df
+-0,         91,         91,        1,    84480, 0x0dde1e03
+-0,         92,         92,        1,    84480, 0xd8f0ff65
+-0,         93,         93,        1,    84480, 0xbeb9ae1a
+-0,         94,         94,        1,    84480, 0x416d1468
+-0,         95,         95,        1,    84480, 0x66c87d4c
+-0,         96,         96,        1,    84480, 0xa67c0774
+-0,         97,         97,        1,    84480, 0xd8f8aec1
+-0,         98,         98,        1,    84480, 0xadfa502b
+-0,         99,         99,        1,    84480, 0x50bf20e4
+-0,        100,        100,        1,    84480, 0xbcb3d8cc
+-0,        101,        101,        1,    84480, 0xa54677d7
+-0,        102,        102,        1,    84480, 0x3566042d
+-0,        103,        103,        1,    84480, 0x4c9eed57
+-0,        104,        104,        1,    84480, 0xc3b90e58
+-0,        105,        105,        1,    84480, 0x3c042bfa
+-0,        106,        106,        1,    84480, 0x19f8e890
+-0,        107,        107,        1,    84480, 0xd3dacfb9
+-0,        108,        108,        1,    84480, 0x2365fc6f
+-0,        109,        109,        1,    84480, 0xa2c19d00
+-0,        110,        110,        1,    84480, 0xce94336f
+-0,        111,        111,        1,    84480, 0xfa9bcf14
+-0,        118,        118,        1,    84480, 0x24d6a243
++0,         37,         37,        1,    84480, 0x09c8b0d1
++0,         38,         38,        1,    84480, 0x5b466c0e
++0,         39,         39,        1,    84480, 0x5d94a124
++0,         40,         40,        1,    84480, 0x9cedd3ab
++0,         41,         41,        1,    84480, 0xb2d4e936
++0,         42,         42,        1,    84480, 0x3b66009e
++0,         43,         43,        1,    84480, 0xeb53d742
++0,         44,         44,        1,    84480, 0xb77e8e26
++0,         45,         45,        1,    84480, 0xe69b654d
++0,         46,         46,        1,    84480, 0xc3b84b90
++0,         47,         47,        1,    84480, 0xa0d023a7
++0,         48,         48,        1,    84480, 0x68a1a8dd
++0,         49,         49,        1,    84480, 0x1d307a21
++0,         50,         50,        1,    84480, 0x8d85856e
++0,         51,         51,        1,    84480, 0xe5ab4713
++0,         52,         52,        1,    84480, 0xcd396abc
++0,         53,         53,        1,    84480, 0x2b1d5892
++0,         54,         54,        1,    84480, 0x9d2d7d5a
++0,         55,         55,        1,    84480, 0x417475ba
++0,         56,         56,        1,    84480, 0xec26e5cd
++0,         57,         57,        1,    84480, 0xe7507c17
++0,         58,         58,        1,    84480, 0xcba3eb65
++0,         59,         59,        1,    84480, 0xf235b679
++0,         60,         60,        1,    84480, 0x00351a27
++0,         61,         61,        1,    84480, 0xef73ce66
++0,         62,         62,        1,    84480, 0x2cdae8a4
++0,         63,         63,        1,    84480, 0xaf9c3401
++0,         64,         64,        1,    84480, 0x161ee42c
++0,         65,         65,        1,    84480, 0x723561fb
++0,         66,         66,        1,    84480, 0xa8fb4687
++0,         67,         67,        1,    84480, 0x2e5a697f
++0,         68,         68,        1,    84480, 0xce9970af
++0,         69,         69,        1,    84480, 0x45d40b62
++0,         70,         70,        1,    84480, 0xf94ba9b5
++0,         71,         71,        1,    84480, 0x2efe8679
++0,         72,         72,        1,    84480, 0x9fb8186b
++0,         73,         73,        1,    84480, 0xd5a9cb1b
++0,         74,         74,        1,    84480, 0x6b909cc4
++0,         75,         75,        1,    84480, 0x55477044
++0,         76,         76,        1,    84480, 0x22c076c4
++0,         77,         77,        1,    84480, 0xebfaa81a
++0,         78,         78,        1,    84480, 0xacd2906d
++0,         79,         79,        1,    84480, 0xf538ad13
++0,         80,         80,        1,    84480, 0xc463bcce
++0,         81,         81,        1,    84480, 0x7b81e0e2
++0,         82,         82,        1,    84480, 0x65e81501
++0,         83,         83,        1,    84480, 0x9db937cd
++0,         84,         84,        1,    84480, 0x92af5fb4
++0,         85,         85,        1,    84480, 0x3955c74f
++0,         86,         86,        1,    84480, 0x9d7c4988
++0,         87,         87,        1,    84480, 0xab418148
++0,         88,         88,        1,    84480, 0xb196f8de
++0,         89,         89,        1,    84480, 0x3a120a19
++0,         90,         90,        1,    84480, 0x746105e8
++0,         91,         91,        1,    84480, 0x93301ded
++0,         92,         92,        1,    84480, 0x8310ff80
++0,         93,         93,        1,    84480, 0x8406ae95
++0,         94,         94,        1,    84480, 0xe9491527
++0,         95,         95,        1,    84480, 0xf3027ddf
++0,         96,         96,        1,    84480, 0xb1b907b8
++0,         97,         97,        1,    84480, 0xc4efaec1
++0,         98,         98,        1,    84480, 0x83924fe5
++0,         99,         99,        1,    84480, 0x57d420ed
++0,        100,        100,        1,    84480, 0x3ec5d87a
++0,        101,        101,        1,    84480, 0xccfa76f8
++0,        102,        102,        1,    84480, 0x02b60387
++0,        103,        103,        1,    84480, 0xb148ecbd
++0,        104,        104,        1,    84480, 0x8d6f0e19
++0,        105,        105,        1,    84480, 0xac072b4c
++0,        106,        106,        1,    84480, 0x313be83e
++0,        107,        107,        1,    84480, 0x58bdcfa4
++0,        108,        108,        1,    84480, 0xac27fca7
++0,        109,        109,        1,    84480, 0x29af9d38
++0,        110,        110,        1,    84480, 0xa473338c
++0,        111,        111,        1,    84480, 0x7305cf47
++0,        118,        118,        1,    84480, 0xd868a264
+ 0,        119,        119,        1,    84480, 0xae1c8854
+-0,        120,        120,        1,    84480, 0xbb8968bf
+-0,        121,        121,        1,    84480, 0x6f923623
+-0,        122,        122,        1,    84480, 0x22e98029
+-0,        123,        123,        1,    84480, 0x8ac33af3
+-0,        124,        124,        1,    84480, 0x05947b6e
+-0,        125,        125,        1,    84480, 0xfc35661a
+-0,        126,        126,        1,    84480, 0x0e6b6e47
+-0,        127,        127,        1,    84480, 0x82c764bb
+-0,        128,        128,        1,    84480, 0x57a36833
+-0,        129,        129,        1,    84480, 0xc8dd690a
+-0,        130,        130,        1,    84480, 0x02c47232
+-0,        131,        131,        1,    84480, 0x6645715d
+-0,        132,        132,        1,    84480, 0xc64860f7
+-0,        133,        133,        1,    84480, 0x4f5614b3
+-0,        134,        134,        1,    84480, 0xa70842ca
+-0,        135,        135,        1,    84480, 0x379d8458
+-0,        136,        136,        1,    84480, 0xa14701cf
+-0,        137,        137,        1,    84480, 0xad1aa2b2
+-0,        138,        138,        1,    84480, 0xee28f320
+-0,        139,        139,        1,    84480, 0x505801e9
+-0,        140,        140,        1,    84480, 0x7947233b
+-0,        141,        141,        1,    84480, 0x3ce72a9d
+-0,        142,        142,        1,    84480, 0xa6834e64
+-0,        143,        143,        1,    84480, 0xfebf4d70
+-0,        144,        144,        1,    84480, 0x4a0775e2
+-0,        145,        145,        1,    84480, 0x9d7e945b
+-0,        146,        146,        1,    84480, 0xaa9eadd9
+-0,        147,        147,        1,    84480, 0xaa85c9b1
+-0,        148,        148,        1,    84480, 0xa005edaf
+-0,        149,        149,        1,    84480, 0x7fc4e5cc
+-0,        150,        150,        1,    84480, 0xb0f6e8d1
+-0,        151,        151,        1,    84480, 0x9ef9f330
+-0,        152,        152,        1,    84480, 0xbe14ff1f
+-0,        153,        153,        1,    84480, 0xd494048c
+-0,        154,        154,        1,    84480, 0x046166a7
+-0,        155,        155,        1,    84480, 0x052a09b2
+-0,        156,        156,        1,    84480, 0x71fff4ab
+-0,        157,        157,        1,    84480, 0xb9684e41
+-0,        158,        158,        1,    84480, 0x1ddce068
+-0,        159,        159,        1,    84480, 0xb9de300e
+-0,        160,        160,        1,    84480, 0x13962590
+-0,        161,        161,        1,    84480, 0xde79482f
+-0,        162,        162,        1,    84480, 0x7d1ca064
++0,        120,        120,        1,    84480, 0xbb8a68bf
++0,        121,        121,        1,    84480, 0xa70d3624
++0,        122,        122,        1,    84480, 0xdee48028
++0,        123,        123,        1,    84480, 0x760c3aea
++0,        124,        124,        1,    84480, 0x489d7b5a
++0,        125,        125,        1,    84480, 0x60746608
++0,        126,        126,        1,    84480, 0xc3016e3f
++0,        127,        127,        1,    84480, 0xac8e64b5
++0,        128,        128,        1,    84480, 0xb2b3683b
++0,        129,        129,        1,    84480, 0x0cf46907
++0,        130,        130,        1,    84480, 0xf3737238
++0,        131,        131,        1,    84480, 0xe34b715f
++0,        132,        132,        1,    84480, 0xd8b060ec
++0,        133,        133,        1,    84480, 0x246114a6
++0,        134,        134,        1,    84480, 0x27c142a8
++0,        135,        135,        1,    84480, 0x533d8440
++0,        136,        136,        1,    84480, 0x2a0501b7
++0,        137,        137,        1,    84480, 0x63a3a2c2
++0,        138,        138,        1,    84480, 0xe585f30f
++0,        139,        139,        1,    84480, 0x8f9a01d5
++0,        140,        140,        1,    84480, 0xb0e22326
++0,        141,        141,        1,    84480, 0xec1e2a8d
++0,        142,        142,        1,    84480, 0xcc9f4e61
++0,        143,        143,        1,    84480, 0x7bb74d8d
++0,        144,        144,        1,    84480, 0x78057639
++0,        145,        145,        1,    84480, 0x0734948e
++0,        146,        146,        1,    84480, 0x7f88adf8
++0,        147,        147,        1,    84480, 0xafeac9e4
++0,        148,        148,        1,    84480, 0x731dedd6
++0,        149,        149,        1,    84480, 0xec89e62b
++0,        150,        150,        1,    84480, 0xa0fce8fd
++0,        151,        151,        1,    84480, 0xf21bf346
++0,        152,        152,        1,    84480, 0x2083ff73
++0,        153,        153,        1,    84480, 0xe68f051a
++0,        154,        154,        1,    84480, 0xdb446795
++0,        155,        155,        1,    84480, 0xf1f70aa7
++0,        156,        156,        1,    84480, 0x15ddf535
++0,        157,        157,        1,    84480, 0x84d84eb0
++0,        158,        158,        1,    84480, 0x3b89e144
++0,        159,        159,        1,    84480, 0x85dc30fc
++0,        160,        160,        1,    84480, 0x195926ad
++0,        161,        161,        1,    84480, 0x924c4905
++0,        162,        162,        1,    84480, 0xbf96a100

@@ -1,202 +1,173 @@
 # nvidia-vaapi-driver
 
-This is an VA-API implementation that uses NVDEC as a backend. This implementation is specifically designed to be used by Firefox for accelerated decode of web content, and may not operate correctly in other applications.
+**Experimental `ultra-direct` branch** · [Migration guide](docs/migration.md) · [Testing](docs/testing-infrastructure.md) · [Developer notes](docs/README.md)
 
-# Table of contents
+This Linux driver lets VA-API applications decode video on NVIDIA GPUs.
+It submits work directly to the NVIDIA kernel driver without CUDA, CUVID
+or VDPAU. A separate tracer records NVIDIA's own decoder submissions to
+help bring up new hardware.
 
-- [nvidia-vaapi-driver](#nvidia-vaapi-driver)
-- [Table of contents](#table-of-contents)
-- [Codec Support](#codec-support)
-- [Installation](#installation)
-  - [Quick install](#quick-install)
-  - [Packaging status](#packaging-status)
-  - [Building](#building)
-  - [Removal](#removal)
-- [Configuration](#configuration)
-  - [Upstream regressions](#upstream-regressions)
-  - [Kernel parameters](#kernel-parameters)
-  - [Environment Variables](#environment-variables)
-  - [Firefox](#firefox)
-  - [Chrome](#chrome)
-  - [MPV](#mpv)
-  - [Direct Backend](#direct-backend)
-- [Testing](#testing)
+See [tested GPUs](docs/rm-portability.md#tested-gpus) and [codec coverage](docs/nvdec-codec-coverage.md).
 
-# Codec Support
+## Build and installation
 
-Hardware decoding only, encoding is [not supported](/../../issues/116).
-
-| Codec | Supported | Comments |
-|---|---|---|
-|AV1|:heavy_check_mark:|Firefox 98+ is required.|
-|H.264|:heavy_check_mark:||
-|HEVC|:heavy_check_mark:|Some distros are shipping Firefox and/or FFMPEG with HEVC support disabled due to patent concerns.|
-|VP8|:heavy_check_mark:||
-|VP9|:heavy_check_mark:|Requires being compiled with `gstreamer-codecparsers-1.0`|
-|MPEG-2|:heavy_check_mark:||
-|VC-1|:heavy_check_mark:||
-|MPEG-4|:x:|VA-API does not supply enough of the original bitstream to allow NVDEC to decode it.|
-|JPEG|:x:|This is unlikely to ever work, the two APIs are too different.|
-
-YUV444 is supported but requires:
-
-* \>= Turing (20XX/16XX)
-* HEVC
-* Direct backend
-
-To view which codecs your card is capable of decoding you can use the `vainfo` command with this driver installed, or visit the NVIDIA website [here](https://developer.nvidia.com/video-encode-and-decode-gpu-support-matrix-new#geforce).
-
-# Installation
-
-To install and use `nvidia-vaapi-driver`, follow the steps in installation and configuration. It is recommended to follow testing as well to verify hardware acceleration is working as intended.
-
-**Requirements**
-
-* NVIDIA driver series 470 or 500+
-
-## Quick install
-
-You can use the installer script to install the driver:
+Start with a fresh build directory when switching from `master`. Fetch the
+latest NVIDIA headers, then build and test the driver without installing it.
 
 ```sh
-git clone https://github.com/elFarto/nvidia-vaapi-driver.git
-cd nvidia-vaapi-driver
-./install.sh --deps --clean
-```
-
-The installer builds the driver, backs up any existing `nvidia_drv_video.so`, installs the new driver into libva's driver directory, and runs a `vainfo` smoke test when possible. To skip dependency installation:
-
-```sh
-./install.sh --clean
-```
-
-The installer prints a rollback command if it replaced an existing driver.
-
-## Packaging status
-
-<p align="top"><a href="https://repology.org/project/nvidia-vaapi-driver/versions"><img src="https://repology.org/badge/vertical-allrepos/nvidia-vaapi-driver.svg" alt="repology"><a href="https://repology.org/project/libva-nvidia-driver/versions"><img src="https://repology.org/badge/vertical-allrepos/libva-nvidia-driver.svg" alt="repology" align="top" width="%"></p>
-
-[pkgs.org/nvidia-vaapi-driver](https://pkgs.org/search/?q=nvidia-vaapi-driver) [pkgs.org/libva-nvidia-driver](https://pkgs.org/search/?q=libva-nvidia-driver)
-
-openSUSE: [1](https://software.opensuse.org/package/nvidia-vaapi-driver), [2](https://software.opensuse.org/package/libva-nvidia-driver).
-
-Feel free to add your distributions package in an issue/PR, if it isn't on these websites.
-
-## Building
-
-You'll need `meson`, the `gstreamer-plugins-bad` library, and [`nv-codec-headers`](https://git.videolan.org/?p=ffmpeg/nv-codec-headers.git) installed.
-
-| Package manager | Packages                                        | Optional packages for additional codec support |
-|-----------------|-------------------------------------------------|------------------------------------------------|
-| pacman          | meson gst-plugins-bad ffnvcodec-headers         |                                                |
-| apt             | meson gstreamer1.0-plugins-bad libffmpeg-nvenc-dev libva-dev libegl-dev libdrm-dev | libgstreamer-plugins-bad1.0-dev   |
-| yum/dnf         | meson libva-devel gstreamer1-plugins-bad-freeworld nv-codec-headers libdrm-devel | gstreamer1-plugins-bad-free-devel |
-
-Then run the following commands:
-
-```sh
+./fetch-nvidia.sh
 meson setup build
-meson install -C build
+meson compile -C build
+meson test -C build --print-errorlogs
+LIBVA_DRIVER_NAME=nvidia LIBVA_DRIVERS_PATH="$PWD/build" vainfo --display drm --device /dev/dri/renderD128
 ```
 
-## Removal
+The smoke test needs `vainfo` and access to the selected render node.
+Look for `VA-API NVDEC driver [ultra-direct backend]`. For mpv, run
+`./test.sh video.mp4`. For other applications use `meson devenv -C build`
+or the same two libva environment variables.
 
-By default the driver installs itself as `/usr/lib64/dri/nvidia_drv_video.so` (this might be `/usr/lib/x86_64-linux-gnu/dri/nvidia_drv_video.so` on some distros). To uninstall the driver, simply remove this file. In addition, this file is usually symlinked to `/usr/lib64/dri/vdpau_drv_video.so` (or `/usr/lib/x86_64-linux-gnu/dri/vdpau_drv_video.so`) if the VDPAU to VA-API driver is installed, so this symlink will need to be restored for that driver to work normally again.
+**Installing replaces any existing `nvidia_drv_video.so`.** Run
+`./install.sh` to build, back up the existing module, install and check it.
+Use `./install.sh --deps` to install build prerequisites on supported
+distributions. Save the printed rollback command. To revert a manual
+installation, restore the previous module or reinstall the distribution
+package. Restart applications after changing the driver.
 
-# Configuration
+For packaging, `meson install -C build` installs only the module into
+libva's `driverdir` and honours `DESTDIR`. Distribution packages may
+still contain the original implementation. Build the optional tracer
+with `meson compile -C build trace-nvdec`.
 
-## Upstream regressions
+Use x86-64 Linux with glibc, a GNU C23 compiler, Meson 1.3+ and
+[libva 2.23+](https://github.com/intel/libva/releases/tag/2.23.0) (VA-API 1.23+).
+Older headers lack `VAProfileH264High422`. Check the API version with
+`pkg-config --modversion libva`.
 
-The EGL backend is broken on driver versions 525 or later due to a regression. Users running these drivers should use the [direct backend](#direct-backend) instead.
+Run the first command for your distribution. Uncomment the second for
+compatibility testing and both extra commands for the full regression suite.
 
-For more information read the [upstream bug report](https://forums.developer.nvidia.com/t/cueglstreamproducerconnect-returns-error-801-on-525-53-driver/233610) or [issue #126](/../../issues/126).
+### Required Packages
 
-## Kernel parameters
+**Fedora 44**
 
-This library requires that the `nvidia_drm` kernel module is [configured with the parameter](https://wiki.archlinux.org/title/Kernel_parameters) `nvidia-drm.modeset=1`
-
-## Environment Variables
-
-Environment variables used to control the behavior of this library.
-
-| Variable | Purpose |
-|---|---|
-| `NVD_LOG` | Used to control logging. `1` to log to stdout, anything else to append to the given file. |
-| `NVD_MAX_INSTANCES` | Controls the maximum concurrent instances of the driver will be allowed per-process. This option is only really useful for older GPUs with not much VRAM, especially with Firefox on video heavy websites. |
-| `NVD_BACKEND` | Controls which backend this library uses. Either `egl`, or `direct` (default). See [direct backend](#direct-backend) for more details. |
-| `NVD_MAX_DETACHED_BACKING_IMAGE_BYTES` | Target upper bound (in bytes) on the size of the detached backing-image cache used by the direct backend to recycle decode surfaces across stream switches. Lower this on low-VRAM GPUs to reduce memory usage at the cost of more re-allocation when streams change. Set to `0` to reclaim every eligible detached image. Default: scales with the GPU — total VRAM / 64 (~1.6%), clamped to 64 MiB–512 MiB; falls back to `134217728` (128 MiB) if the VRAM size cannot be queried. |
-| `NVD_MAX_DETACHED_BACKING_IMAGES` | Target upper bound on the number of cached detached backing images. Set to `0` to reclaim every eligible detached image. Default: `16`. |
-| `NVD_SINGLE_BUFFER` | Set to `1` to make all planes share one DRM modifier, avoiding Chromium's modifier CHECK on small YUV surfaces (see [#474](https://github.com/elFarto/nvidia-vaapi-driver/issues/474)). Keep this setting local to the browser: per-plane importers such as mpv and GStreamer can misinterpret the shared-buffer layout. |
-| `NVD_WAIT_ON_END_PICTURE` | Set to `1` to make `vaEndPicture` wait until the decoded frame has been resolved, for surfaces that have been exported. Works around clients that don't call `vaSyncSurface` before using a frame, such as Chromium based browsers (see [#475](https://github.com/elFarto/nvidia-vaapi-driver/issues/475)). Costs decode throughput, so it's off by default; keep it local to the browser. |
-
-## Firefox
-
-Due to license, Firefox on Linux does not support HEVC till now.
-To use the driver with firefox you will need at least Firefox 96, `ffmpeg` compiled with vaapi support (`ffmpeg -hwaccels` output should include vaapi), and the following config options need to be set in the `about:config` page:
-
-| Option | Value | Reason |
-|---|---|---|
-| media.ffmpeg.vaapi.enabled | true | Required until Firefox 137, enables the use of VA-API. |
-| media.hardware-video-decoding.force-enabled | true | Required since Firefox 137, enables hardware acceleration. |
-| media.rdd-ffmpeg.enabled | true | Required, default on FF97. Forces ffmpeg usage into the RDD process, rather than the content process. |
-| media.av1.enabled | false | Optional, disables AV1. If your GPU doesn't support AV1, this will prevent sites using it and falling back to software decoding. |
-| gfx.x11-egl.force-enabled | true | Required, this driver requires that Firefox use the EGL backend. It may be enabled by default. It is recommended to test it with the `MOZ_X11_EGL=1` environment variable before enabling it in the Firefox configuration. |
-| widget.dmabuf.force-enabled | true | Required on NVIDIA 470 series drivers. Note that Firefox isn't coded to allow DMA-BUF support without GBM support, so it may not function completely correctly when it's forced on. |
-
-In addition the following environment variables need to be set. For permanent configuration `/etc/environment` may suffice.
-
-| Variable | Value | Reason |
-|---|---|---|
-| MOZ_DISABLE_RDD_SANDBOX | 1 | Disables the sandbox for the RDD process that the decoder runs in. |
-| LIBVA_DRIVER_NAME | nvidia | Required for libva 2.20+, forces libva to load this driver. |
-| __EGL_VENDOR_LIBRARY_FILENAMES | /usr/share/glvnd/egl_vendor.d/10_nvidia.json | Required for the 470 driver series only. It overrides the list of drivers the glvnd library can use to prevent Firefox from using the MESA driver by mistake. |
-| CUDA_DISABLE_PERF_BOOST | 1 | Optional. Requires NVIDIA driver >= 580.105.08. Disables the forced power boost the GPU gets when CUDA is activated. This should reduce the power usage when decoding video. This setting is the equivilent of the 'CUDA Force P2' NVIDIA Profile Inspector setting on Windows. |
-
-When libva is used it will log out some information, which can be excessive when Firefox initalises it multiple times per page. This logging can be suppressed by adding the following line to the `/etc/libva.conf` file:
-```
-LIBVA_MESSAGING_LEVEL=1
+```sh
+sudo dnf install git gcc meson ninja-build python3 pkgconf-pkg-config kernel-headers libdrm-devel libva-devel
+# sudo dnf install curl ffmpeg libglvnd-devel  # compatibility
+# sudo dnf install ffmpeg-devel mesa-libgbm-devel libva-utils gstreamer1-plugins-bad-free-devel  # regression
 ```
 
-If you're using the Snap version of Firefox, it will be unable to access the host version of the driver that is installed.
+For testing, use [RPM Fusion's full FFmpeg](https://rpmfusion.org/Howto/Multimedia).
+Fedora's `ffmpeg-free` lacks required encoders.
 
-## Chrome
-Accelerated video decoding has been reported to work on Chrome version >= 129 with NVIDIA driver version >= 565.57.01. It might work on slightly older versions of
-Chrome and/or NVIDIA driver, but glitches and bugs have been reported.
+**Ubuntu 26.04 or Debian with libva 2.23+** (Debian 13 ships [2.22](https://packages.debian.org/trixie/libva-dev))
 
-These flags should suffice: `--enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiOnNvidiaGPUs,VaapiIgnoreDriverChecks`. Note that the [direct backend](#direct-backend) must be used.
+```sh
+sudo apt install git build-essential meson ninja-build python3 pkg-config libdrm-dev libva-dev
+# sudo apt install curl ffmpeg libegl-dev libgl-dev libgles-dev  # compatibility
+# sudo apt install libavutil-dev libgbm-dev vainfo libgstreamer-plugins-bad1.0-dev  # regression
+```
 
-  On Wayland, also try `--ozone-platform=wayland` or `--ozone-platform-hint=auto`.
+**Arch Linux**
 
-If wrong or stale frames appear, for example when stepping through a paused video or seeking, set `NVD_WAIT_ON_END_PICTURE=1`. High speed playback that is already close to the decoder's limit can stutter with it.
+```sh
+sudo pacman -S --needed git base-devel meson ninja python libdrm libva
+# sudo pacman -S --needed curl ffmpeg libglvnd  # compatibility
+# sudo pacman -S --needed mesa libva-utils gst-plugins-bad-libs  # regression
+```
 
-While there is no official support, there is a community of users. If you encounter problems, you could leave a comment [here](../../issues/5).
+## Runtime configuration
 
-## MPV
+- Set `LIBVA_DRIVER_NAME=nvidia` to select this module.
+- By default the display selects the GPU. Set `NVD_GPU` to a decimal
+  NVIDIA minor or a hexadecimal RM GPU ID to override the decoder.
+  The render node still selects the presentation device.
+- Use `NVD_SPLIT_PLANES=1` only for clients that need the
+  [Vulkan plane-offset workaround](docs/va-vulkan-import.md).
+  The default export uses one DMA-BUF object.
 
-Currently this only works with a recent MPV version (at least 0.36.0).
+- Set `NVD_WAIT_ON_END_PICTURE=1` for clients that read exported DMA-BUFs
+  without calling `vaSyncSurface`. This makes `vaEndPicture` wait for completion
+  if either the decode target or a separate display target was already exported.
+  It can reduce throughput. Leave it unset or set it to `0` for normal asynchronous submission.
+- Set `NVD_LOG` to `off`, `error`, `warn` (default), `info` or `debug` for
+  stderr logging. `1` also enables debug logging. A path containing a slash,
+  such as `NVD_LOG=./nvidia-vaapi.log`, appends debug messages to that file.
+  If opening it fails, the driver reports the error and uses stderr at the default level.
 
-There's no real reason to run it with mpv except for testing, as mpv already supports using nvdec directly. The `test.sh` script will run mpv with the file provided and various environment variables set to use the newly built driver
+## Run the VA-API hardware checks
 
-## Direct Backend
+Enable NVIDIA DRM modesetting (`nvidia-drm.modeset=1`). Your user needs
+access to the NVIDIA devices and the DRM render node. Replace `128` with
+the suffix of your render node, such as `129` for `/dev/dri/renderD129`.
 
-The direct backend is a experimental backend that accesses the NVIDIA kernel driver directly, rather than using EGL to share the buffers. This allows us
-a greater degree of control over buffer allocation and freeing.
+```sh
+meson setup --reconfigure build -Dtest_groups=compat -Dtest_routes=auto@128
+meson test -C build --suite compat --print-errorlogs
+```
 
-The direct backend has been tested on a variety of hardware from the Kepler to Lovelace generations, and seems to be working fine. If you find any compatibility issues, please leave a comment [here](/../../issues/126).
+Meson prepares eight short clips automatically, including a checksum-verified
+VC-1 download. The tests use the local build. MPEG-2 checks decode and DRM
+export. The other seven compare displayed pixels through EGL. Check which
+profiles were skipped. See the [testing guide](docs/testing-infrastructure.md)
+for multi-GPU routes and regression tests.
 
-Given this backend accesses the NVIDIA driver directly, via NVIDIA's unstable API, this module is likely to break often with new versions of the kernel driver. If you encounter issues using this backend raise an issue and including logs generated by `NVD_LOG=1`.
+## Capture a trace and report a problem
 
-This backend uses headers files from the NVIDIA [open-gpu-kernel-modules](https://github.com/NVIDIA/open-gpu-kernel-modules)
-project. The `extract_headers.sh` script, along with the `headers.in` file list which files we need, and will copy them from a checked out version of the NVIDIA project to the `nvidia-include` directory. This is done to prevent everyone needing to checkout that project.
+Tracing works headlessly even when the VA driver fails. It requires FFmpeg
+with NVDEC support and NVIDIA's `libcuda` and `libnvcuvid`.
 
-# Testing
+```sh
+meson compile -C build trace-compat
+```
 
-To verify that the driver is being used to decode video, you can use nvidia-settings or nvidia-smi.
+This prepares the same clips and prints the path to a new archive. To trace
+only `/dev/nvidia1`, prefix the command with `NV_TRACE_MINOR=1`.
 
-- nvidia-settings
+**Review the archive before sharing.** It can contain local paths, memory
+addresses and video fragments. Check `report.txt` and `capture.txt`, then
+[open a compatibility report](https://github.com/elFarto/nvidia-vaapi-driver/issues/new?template=compatibility.yml)
+with the archive, distribution and test results. [Tracing details](docs/rm-tracer.md)
 
-  By selecting the relevant GPU on the left of the nvidia-settings window, it will show `Video Engine Utilization` on the right. While playing a video this value should be non-zero.
+## Run Firefox or Chrome
 
-- nvidia-smi
+Use a native browser package and close existing browser processes first.
+Run the commands from the repository root. To verify decoding, play a video
+and look for `vaEndPicture` lines with `-> 0` in the terminal.
 
-  Running `nvidia-smi` while decoding a video should show a Firefox process with `C` in the `Type` column. In addition `nvidia-smi pmon` will show the usage of the decode engine per-process, and `nvidia-smi dmon` will show the usage per-GPU. When using nvidia open gpu kernel modules, the usage of the decode engine may not be displayed correctly.
+### Firefox setup
+
+In `about:config`, set `media.hardware-video-decoding.force-enabled` to
+`true`. Install the module in its own directory so Firefox's decoder sandbox
+can read it without replacing the distribution's driver.
+
+```sh
+driverdir="$(pkg-config --variable=driverdir libva)/ultra-direct"
+sudo install -Dm755 build/nvidia_drv_video.so "$driverdir/nvidia_drv_video.so"
+LIBVA_DRIVER_NAME=nvidia LIBVA_DRIVERS_PATH="$driverdir" NVD_LOG=debug firefox
+```
+
+On X11, add `MOZ_X11_EGL=1` if Firefox is not using EGL.
+
+### Chrome and Chromium setup
+
+Use `chromium` in place of `google-chrome` if appropriate. Leave
+`NVD_SPLIT_PLANES` unset to avoid a [GPU process crash](docs/va-vulkan-import.md#chrome-x11-split-plane-crash).
+
+**X11**
+
+```sh
+LIBVA_DRIVER_NAME=nvidia LIBVA_DRIVERS_PATH="$PWD/build" NVD_LOG=debug \
+google-chrome --enable-features=Vulkan,DefaultANGLEVulkan,VulkanFromANGLE,AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiOnNvidiaGPUs,VaapiIgnoreDriverChecks
+```
+
+**Wayland**
+
+```sh
+LIBVA_DRIVER_NAME=nvidia LIBVA_DRIVERS_PATH="$PWD/build" NVD_LOG=debug \
+google-chrome --ozone-platform=wayland --use-gl=angle --use-angle=gl --disable-features=Vulkan \
+    --enable-features=AcceleratedVideoDecodeLinuxGL,AcceleratedVideoDecodeLinuxZeroCopyGL,VaapiOnNvidiaGPUs,VaapiIgnoreDriverChecks
+```
+
+On Wayland, some builds also require `--disable-gpu-sandbox`. This reduces
+isolation. Use it only for [trusted local playback tests](docs/va-playback.md#interpret-results).

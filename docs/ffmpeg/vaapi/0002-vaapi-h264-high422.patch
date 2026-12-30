@@ -1,0 +1,48 @@
+--- a/libavcodec/vaapi_decode.c
++++ b/libavcodec/vaapi_decode.c
+@@ -458,6 +458,7 @@
+                                       H264High10  ),
+     MAP(H264,        H264_HIGH_10,    H264High10  ),
+ #endif
++    MAP(H264,        H264_HIGH_422,   H264High422 ),
+     MAP(H264,        H264_CONSTRAINED_BASELINE,
+                            H264ConstrainedBaseline),
+     MAP(H264,        H264_MAIN,       H264Main    ),
+--- a/libavcodec/h264_slice.c
++++ b/libavcodec/h264_slice.c
+@@ -825,9 +825,12 @@
+                 *fmt++ = AV_PIX_FMT_GBRP10;
+             } else
+                 *fmt++ = AV_PIX_FMT_YUV444P10;
+-        } else if (CHROMA422(h))
++        } else if (CHROMA422(h)) {
++#if CONFIG_H264_VAAPI_HWACCEL
++            *fmt++ = AV_PIX_FMT_VAAPI;
++#endif
+             *fmt++ = AV_PIX_FMT_YUV422P10;
+-        else {
++        } else {
+ #if CONFIG_H264_VAAPI_HWACCEL
+             // Just add as candidate. Whether VAProfileH264High10 usable or
+             // not is decided by vaapi_decode_make_config() defined in FFmpeg
+@@ -884,6 +887,9 @@
+             else
+                 *fmt++ = AV_PIX_FMT_YUV444P;
+         } else if (CHROMA422(h)) {
++#if CONFIG_H264_VAAPI_HWACCEL
++            *fmt++ = AV_PIX_FMT_VAAPI;
++#endif
+             if (h->avctx->color_range == AVCOL_RANGE_JPEG)
+                 *fmt++ = AV_PIX_FMT_YUVJ422P;
+             else
+--- a/libavcodec/vaapi_h264.c
++++ b/libavcodec/vaapi_h264.c
+@@ -265,7 +265,7 @@
+             .log2_max_pic_order_cnt_lsb_minus4      = sps->log2_max_poc_lsb - 4,
+             .delta_pic_order_always_zero_flag       = sps->delta_pic_order_always_zero_flag,
+         },
+-        .pic_init_qp_minus26                        = pps->init_qp - 26,
++        .pic_init_qp_minus26                        = pps->init_qp - 26 - (sps->chroma_format_idc == 2 ? 6 * (sps->bit_depth_luma - 8) : 0),
+         .pic_init_qs_minus26                        = pps->init_qs - 26,
+         .chroma_qp_index_offset                     = pps->chroma_qp_index_offset[0],
+         .second_chroma_qp_index_offset              = pps->chroma_qp_index_offset[1],

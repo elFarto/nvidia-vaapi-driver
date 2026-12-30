@@ -1,34 +1,40 @@
-name: ubuntu
+name: build
 
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: '25 5 * * 1'
+
+permissions:
+  contents: read
 
 jobs:
-  ci:
+  build:
+    runs-on: ubuntu-latest
+    container: fedora:44
     strategy:
       matrix:
-        compiler: [clang-15, gcc]
-        os: [ubuntu-22.04]
-    runs-on: ${{ matrix.os }}
+        compiler: [gcc, clang]
     env:
       CC: ${{ matrix.compiler }}
-      DISTRO: ${{ matrix.os }}
     steps:
-    - name: 'Checkout'
-      uses: actions/checkout@v7
-    - name: 'Install toolchain'
-      if: ${{ (matrix.compiler == 'clang-15') }}
-      run: .github/workflows/install-clang.sh 15
-    - name: 'Install prerequisites'
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y \
-          libdrm-dev \
-          libva-dev \
-          libegl-dev \
-          meson
-    - name: 'Configure'
-      run: meson setup ./builddir --prefix=/usr -D werror=true
-    - name: 'Build'
-      run: meson compile -C ./builddir
-    - name: 'Install'
-      run: sudo meson install -C ./builddir
+      - name: Install prerequisites
+        run: |
+          dnf install -y git gcc clang binutils meson ninja-build python3 pkgconf-pkg-config kernel-headers libdrm-devel libva-devel
+      - uses: actions/checkout@v7
+      - name: Fetch latest NVIDIA headers
+        run: ./fetch-nvidia.sh
+      - name: Build driver and tracer
+        run: |
+          meson setup build
+          meson compile -C build va trace-nvdec
+      - name: Run host tests
+        run: meson test -C build --print-errorlogs
+      - name: Check staged driver
+        run: |
+          DESTDIR="$PWD/stage" meson install -C build
+          driver="$PWD/stage$(pkg-config --variable=driverdir libva)/nvidia_drv_video.so"
+          test -f "$driver"
+          nm -D --defined-only "$driver" | grep -w __vaDriverInit_1_0
+          if readelf -d "$driver" | grep -Ei 'NEEDED.*lib(cuda|nvcuvid|EGL|gst|vdpau)'; then exit 1; fi

@@ -1,0 +1,56 @@
+name: GPU compatibility report
+description: Share a working configuration, an untested GPU, or a failure.
+title: "[Compatibility] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Reports from working GPUs are welcome. Include your GPU and driver version in the title.
+        Follow the [build and test instructions](https://github.com/elFarto/nvidia-vaapi-driver/tree/ultra-direct#run-the-va-api-hardware-checks) first.
+  - type: input
+    id: gpu
+    attributes:
+      label: NVIDIA GPU and driver version
+      placeholder: GeForce RTX 5070, 620.85.02
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Linux distribution and kernel
+      placeholder: Fedora 44, 7.3.8-200.fc44.x86_64
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: Overall compatibility result
+      description: Use the result from the VA-API check script, or state that you could not build or finish the checks.
+      options:
+        - PASS
+        - PARTIAL
+        - UNTESTED
+        - FAIL
+        - Could not build or finish the report
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Commands and observations
+      description: Include any options, errors, or unexpected behaviour. On multi-GPU systems, mention the render node, NVD_GPU setting and intended decoder.
+      placeholder: meson test -C build --suite compat
+  - type: textarea
+    id: report
+    attributes:
+      label: Compatibility report or error output
+      description: Paste the terminal output here if you are not attaching an archive. Include the GPU identity, driver version and check summary when available.
+      render: text
+  - type: textarea
+    id: trace
+    attributes:
+      label: Reviewed trace archive
+      description: |
+        For failed or untested configurations, run `meson compile -C build trace-compat`. The target prepares the samples and prints the archive path.
+        Drag the archive here. It already contains report.txt and capture.txt.
+        **Review before uploading.** Public traces can include local paths, memory addresses and video fragments. Avoid private recordings.
