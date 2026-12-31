@@ -47,7 +47,7 @@ static int32_t rm_ioctl_fd(int32_t fd, uint32_t nr, void* arg, size_t size) {
 }
 
 static int32_t query_version_common(int32_t fd, nv_ioctl_rm_api_version_t* version) {
-   *version = (nv_ioctl_rm_api_version_t){.cmd = NV_RM_API_VERSION_CMD_RELAXED};
+   *version = (nv_ioctl_rm_api_version_t){.cmd = NV_RM_API_VERSION_CMD_QUERY};
    return rm_ioctl_fd(fd, NV_ESC_CHECK_VERSION_STR, version, sizeof *version);
 }
 
