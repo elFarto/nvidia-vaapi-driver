@@ -153,7 +153,8 @@ static uint32_t block_bpp_kind(const rm_profile* profile, uint32_t plane_bpp) {
 }
 
 static bool has_separate_origin(const rm_profile* profile) {
-   return profile->copy_class == PASCAL_DMA_COPY_B || profile->copy_class == BLACKWELL_DMA_COPY_B;
+   /* Only Kepler among the supported classes packs X and Y into one word. */
+   return profile->copy_class != KEPLER_DMA_COPY_A;
 }
 
 static int32_t write_block(const rm_profile* profile, nv_cmd_writer* writer, bool destination, const nv_layout* layout, uint32_t plane_width,

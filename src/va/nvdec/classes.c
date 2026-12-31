@@ -3,6 +3,12 @@
 #include <stddef.h>
 #include <classes/dma-copy/cla0b5.h>
 #include <classes/dma-copy/clc1b5.h>
+#include <classes/dma-copy/clc3b5.h>
+#include <classes/dma-copy/clc5b5.h>
+#include <classes/dma-copy/clc6b5.h>
+#include <classes/dma-copy/clc7b5.h>
+#include <classes/dma-copy/clc8b5.h>
+#include <classes/dma-copy/clc9b5.h>
 #include <classes/dma-copy/clcab5.h>
 
 #include "copy.h"
@@ -23,7 +29,11 @@ const nv_video_class nv_video_classes[] = {
     {0},
 };
 
-const uint32_t nv_copy_classes[] = {BLACKWELL_DMA_COPY_B, PASCAL_DMA_COPY_B, KEPLER_DMA_COPY_A, 0};
+const uint32_t nv_copy_classes[] = {
+    BLACKWELL_DMA_COPY_B, BLACKWELL_DMA_COPY_A, HOPPER_DMA_COPY_A,
+    AMPERE_DMA_COPY_B, AMPERE_DMA_COPY_A, TURING_DMA_COPY_A,
+    VOLTA_DMA_COPY_A, PASCAL_DMA_COPY_B, KEPLER_DMA_COPY_A, 0,
+};
 
 bool nv_copy_class_supported(uint32_t cls) {
    for (const uint32_t* copy = nv_copy_classes; *copy; ++copy) {

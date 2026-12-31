@@ -30,6 +30,12 @@
 #include <class/cl50a0.h>
 #include <classes/dma-copy/cla0b5.h>
 #include <classes/dma-copy/clc1b5.h>
+#include <classes/dma-copy/clc3b5.h>
+#include <classes/dma-copy/clc5b5.h>
+#include <classes/dma-copy/clc6b5.h>
+#include <classes/dma-copy/clc7b5.h>
+#include <classes/dma-copy/clc8b5.h>
+#include <classes/dma-copy/clc9b5.h>
 #include <classes/dma-copy/clcab5.h>
 #include <classes/host/clc46f.h>
 #include <classes/video/clc9b0.h>
@@ -616,6 +622,9 @@ static int32_t test_profile_and_backend(void)
     add_class(&caps, NVC7B0_VIDEO_DECODER);
     add_engine(&caps, NV2080_ENGINE_TYPE_NVDEC0, NVC7B0_VIDEO_DECODER);
     CHECK_RC(select_profile(&caps, &profile));
+    add_engine(&caps, NV2080_ENGINE_TYPE_COPY0, AMPERE_DMA_COPY_B);
+    CHECK_RC(select_profile(&caps, &profile));
+    CHECK(profile.copy_class == AMPERE_DMA_COPY_B && profile.copy_engine == NV2080_ENGINE_TYPE_COPY0);
     CHECK(profile.decoder == NVC7B0_VIDEO_DECODER);
 
     pascal_caps(&caps);
@@ -907,6 +916,7 @@ static int32_t test_copy_image_view(void)
     };
     rm_profile none = { .surface_formats = nv_format_bit(DRM_FORMAT_NV12) };
     CHECK(nv_copy_class_supported(KEPLER_DMA_COPY_A));
+    CHECK(nv_copy_class_supported(AMPERE_DMA_COPY_B));
     CHECK(nv_copy_class_supported(PASCAL_DMA_COPY_B));
     CHECK(nv_copy_class_supported(BLACKWELL_DMA_COPY_B));
     CHECK(!nv_copy_class_supported(0));
@@ -919,6 +929,7 @@ static int32_t test_copy_image_view(void)
     nv_copy_region region = { .src = &src, .dst = &dst, .rect = rect };
     uint32_t words[256];
     nv_cmd_writer writer;
+
     channel_writer_init(&writer, words, sizeof words / sizeof *words);
     CHECK_RC(nv_copy_encode_regions(&pascal, &writer, &region, 1, 0x123456780ULL, 9, true));
     CHECK(writer.count == 44);
@@ -948,6 +959,20 @@ static int32_t test_copy_image_view(void)
     CHECK(words[39] == 1 && words[40] == 0x23456780u && words[41] == 9);
     CHECK(words[42] == pb_inc(4, NVC1B5_LAUNCH_DMA, 1));
     CHECK(DRF_VAL(C1B5, _LAUNCH_DMA, _SEMAPHORE_TYPE, words[43]) == 1);
+
+    const uint32_t compatible[] = {
+        VOLTA_DMA_COPY_A, TURING_DMA_COPY_A, AMPERE_DMA_COPY_A,
+        AMPERE_DMA_COPY_B, HOPPER_DMA_COPY_A, BLACKWELL_DMA_COPY_A,
+    };
+    for (size_t i = 0; i < sizeof compatible / sizeof *compatible; ++i) {
+        rm_profile profile = pascal;
+        profile.copy_class = compatible[i];
+        uint32_t actual[256];
+        channel_writer_init(&writer, actual, sizeof actual / sizeof *actual);
+        CHECK_RC(nv_copy_encode_regions(&profile, &writer, &region, 1, 0x123456780ULL, 9, true));
+        CHECK(writer.count == 44);
+        CHECK(memcmp(actual, words, writer.count * sizeof *words) == 0);
+    }
 
     channel_writer_init(&writer, words, sizeof words / sizeof *words);
     CHECK_RC(nv_copy_encode_regions(&blackwell, &writer, &region, 1, 0, 1, true));

@@ -9,9 +9,9 @@
 #include <class/clb0b5sw.h>
 #include <classes/dma-copy/cla0b5.h>
 #include <classes/dma-copy/clc1b5.h>
-#include <classes/dma-copy/clcab5.h>
 
 #include "gpu_select.h"
+#include "nvdec/copy.h"
 #include "rm/channel.h"
 #include "rm/device.h"
 #include "rm/memory.h"
@@ -117,21 +117,13 @@ int32_t main(void)
 
     uint32_t copy_class = dev->profile.copy_class;
     uint32_t copy_engine = dev->profile.copy_engine;
-    const char *copy_name = nullptr;
-    if (copy_class == KEPLER_DMA_COPY_A) {
-        copy_name = "A0B5";
-    } else if (copy_class == PASCAL_DMA_COPY_B) {
-        copy_name = "C1B5";
-    } else if (copy_class == BLACKWELL_DMA_COPY_B) {
-        copy_name = "CAB5";
-    }
-    if (!copy_name || !copy_engine) {
+    if (!nv_copy_class_supported(copy_class) || !copy_engine) {
         printf("skipped: no supported DMA copy class on this GPU\n");
         rc = 77;
         goto out;
     }
-    printf("card minor %u, copy class %s (%#x), engine %#x, driver %s\n",
-           selection.card->minor_number, copy_name, copy_class, copy_engine,
+    printf("card minor %u, copy class %04X, engine %#x, driver %s\n",
+           selection.card->minor_number, copy_class, copy_engine,
            inventory.driver.string);
 
     CHECK_RC(rm_memory_alloc(dev, RM_MEMORY_KIND_LOCAL, TEST_ALLOC_BYTES,
